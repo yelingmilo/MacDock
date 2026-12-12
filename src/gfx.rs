@@ -1326,22 +1326,117 @@ mod smooth_text_tests {
     }
 }
 
-/// A new D3D11 device with BGRA support and multithread protection on, for whoever must not share `d3d()`.
+fn pick_low_power_adapter() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+        DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+    };
+
+    unsafe {
+        let factory1: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+
+        if let Ok(factory6) = factory1.cast::<IDXGIFactory6>() {
+            let mut idx = 0;
+            while let Ok(adapter) = factory6
+                .EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+            {
+                if let Ok(desc) = adapter.GetDesc1() {
+                    let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                    if !is_sw {
+                        return Some(adapter);
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        let mut best: Option<(usize, IDXGIAdapter1)> = None;
+        let mut idx = 0;
+        while let Ok(adapter) = factory1.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter.GetDesc1() {
+                let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                if !is_sw {
+                    let vram = desc.DedicatedVideoMemory;
+                    if best.as_ref().map_or(true, |(min_vram, _)| vram < *min_vram) {
+                        best = Some((vram, adapter));
+                    }
+                }
+            }
+            idx += 1;
+        }
+        best.map(|(_, a)| a)
+    }
+}
+
+/// A new D3D11 device with BGRA support and multithread protection on, pinned to a low-power adapter.
 pub fn new_d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)> {
     use windows::core::Interface;
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_11_0,
+    };
     use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+
+    let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
     let (mut dev, mut ctx) = (None, None);
     unsafe {
-        D3D11CreateDevice(
-            None, D3D_DRIVER_TYPE_HARDWARE, windows::Win32::Foundation::HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx),
-        )
-        .ok()?;
+        let created = if let Some(adapter1) = pick_low_power_adapter() {
+            let adapter: IDXGIAdapter = adapter1.cast().ok()?;
+            D3D11CreateDevice(
+                Some(&adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+        } else {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+        };
+        created.ok()?;
     }
     let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev?, ctx?);
     if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
         let _ = unsafe { mt.SetMultithreadProtected(true) };
     }
     Some((dev, ctx))
+}
+
+/// Notify the DXGI driver that idle internal buffers and video-memory pages can be reclaimed.
+pub fn trim_d3d(dev: &windows::Win32::Graphics::Direct3D11::ID3D11Device) {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
+    if let Ok(dxgi3) = dev.cast::<IDXGIDevice3>() {
+        unsafe {
+            dxgi3.Trim();
+        }
+    }
+}
+
+/// Trim the UI thread's shared D3D11 device after fullscreen sleep or prolonged idle.
+pub fn trim_ui_d3d() {
+    D3D.with(|c| {
+        if let Some((dev, ctx)) = c.borrow().as_ref() {
+            unsafe {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+            trim_d3d(dev);
+        }
+    });
 }

@@ -285,6 +285,12 @@ impl Captures {
         self.caps.clear();
         self.order.clear();
         self.region = RECT::default();
+        self.staging = None;
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+        }
+        crate::gfx::trim_d3d(&self.dev);
     }
 
     fn start(&self, h: isize) -> Option<Cap> {

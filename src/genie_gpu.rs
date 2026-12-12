@@ -350,6 +350,7 @@ impl Gpu {
                 self.size = (1, 1);
             }
         }
+        crate::gfx::trim_d3d(&self.dev);
     }
 }
 
