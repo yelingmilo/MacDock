@@ -10,8 +10,9 @@ use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DrawTextW, EndPaint, InvalidateRect, SetBkMode, SetTextColor, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    HBRUSH, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -34,7 +35,13 @@ thread_local! {
 
 struct Card {
     hwnd: isize,
+    /// DWM thumbnail handle, or 0 for a fallback card.
     thumbnail: isize,
+    /// The source cannot be thumbnailed (elevated, minimized with no client, or a
+    /// window DWM refuses); the card is drawn from its icon and title instead.
+    fallback: bool,
+    /// The source's icon, borrowed from `WM_GETICON`/the class (never destroyed).
+    icon: isize,
     bounds: RECT,
     title: String,
 }
@@ -48,6 +55,7 @@ struct Preview {
     close: RECT,
     header: i32,
     margin: i32,
+    scale: f32,
 }
 
 /// Show live DWM thumbnails for up to five source windows.
@@ -108,18 +116,6 @@ pub fn show(
         if !unsafe { IsWindow(source) }.as_bool() {
             continue;
         }
-        let Ok(thumbnail) = (unsafe { DwmRegisterThumbnail(hwnd, source) }) else {
-            continue;
-        };
-        let size = match unsafe { DwmQueryThumbnailSourceSize(thumbnail) } {
-            Ok(size) if size.cx > 0 && size.cy > 0 => (size.cx, size.cy),
-            _ => {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(thumbnail);
-                }
-                continue;
-            }
-        };
         let left = margin + i as i32 * (card_w + gap);
         let bounds = RECT {
             left,
@@ -127,34 +123,55 @@ pub fn show(
             right: left + card_w,
             bottom: header + image_h,
         };
-        let inset = (8.0 * scale).round() as i32;
-        let inner_w = (card_w - inset * 2).max(1);
-        let inner_h = (image_h - inset * 2).max(1);
-        let factor = (inner_w as f64 / size.0 as f64).min(inner_h as f64 / size.1 as f64);
-        let draw_w = (size.0 as f64 * factor).round() as i32;
-        let draw_h = (size.1 as f64 * factor).round() as i32;
-        let image = RECT {
-            left: left + (card_w - draw_w) / 2,
-            top: header + (image_h - draw_h) / 2,
-            right: left + (card_w + draw_w) / 2,
-            bottom: header + (image_h + draw_h) / 2,
-        };
-        let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: image,
-            opacity: 255,
-            fVisible: BOOL(1),
-            ..Default::default()
-        };
-        if unsafe { DwmUpdateThumbnailProperties(thumbnail, &props) }.is_err() {
-            unsafe {
-                let _ = DwmUnregisterThumbnail(thumbnail);
+        // A window can be listed yet not thumbnailable: an elevated window DWM
+        // refuses, a minimized one whose source size is 0x0, or a hand-raised
+        // thumbnail that fails to update. Keep the card and draw the icon and
+        // title instead of dropping it, so hover stays predictable.
+        let mut thumbnail = 0;
+        if let Ok(handle) = unsafe { DwmRegisterThumbnail(hwnd, source) } {
+            if let Ok(size) = unsafe { DwmQueryThumbnailSourceSize(handle) } {
+                if size.cx > 0 && size.cy > 0 {
+                    let inset = (8.0 * scale).round() as i32;
+                    let inner_w = (card_w - inset * 2).max(1);
+                    let inner_h = (image_h - inset * 2).max(1);
+                    let factor =
+                        (inner_w as f64 / size.cx as f64).min(inner_h as f64 / size.cy as f64);
+                    let draw_w = (size.cx as f64 * factor).round() as i32;
+                    let draw_h = (size.cy as f64 * factor).round() as i32;
+                    let image = RECT {
+                        left: left + (card_w - draw_w) / 2,
+                        top: header + (image_h - draw_h) / 2,
+                        right: left + (card_w + draw_w) / 2,
+                        bottom: header + (image_h + draw_h) / 2,
+                    };
+                    let props = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                        rcDestination: image,
+                        opacity: 255,
+                        fVisible: BOOL(1),
+                        fSourceClientAreaOnly: BOOL(0),
+                        ..Default::default()
+                    };
+                    if unsafe { DwmUpdateThumbnailProperties(handle, &props) }.is_ok() {
+                        thumbnail = handle;
+                    }
+                }
             }
-            continue;
+            if thumbnail == 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(handle);
+                }
+            }
         }
         cards.push(Card {
             hwnd: source.0 as isize,
             thumbnail,
+            fallback: thumbnail == 0,
+            icon: if thumbnail == 0 {
+                window_icon(source)
+            } else {
+                0
+            },
             bounds,
             title: title.clone(),
         });
@@ -189,6 +206,7 @@ pub fn show(
             close,
             header,
             margin,
+            scale,
         });
     });
     unsafe {
@@ -211,7 +229,9 @@ pub fn hide() {
     if let Some(preview) = preview {
         unsafe {
             for card in preview.cards {
-                let _ = DwmUnregisterThumbnail(card.thumbnail);
+                if card.thumbnail != 0 {
+                    let _ = DwmUnregisterThumbnail(card.thumbnail);
+                }
             }
             let _ = ShowWindow(preview.hwnd, SW_HIDE);
             let _ = PostMessageW(
@@ -327,7 +347,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if msg == WM_LBUTTONUP && inside(preview.close, x, y) {
                     action = Some((0isize, true));
                 } else if let Some(card) = preview.cards.iter().find(|c| inside(c.bounds, x, y)) {
-                    action = Some((card.hwnd, msg == WM_MBUTTONUP));
+                    // A fallback card carries its own × in the top-right corner;
+                    // a left click there closes the source window.
+                    let spot = ((16.0 * preview.scale).round() as i32).max(12);
+                    let card_close = card.fallback
+                        && x >= card.bounds.right - spot - 8
+                        && y <= card.bounds.top + spot + 8;
+                    action = Some((card.hwnd, msg == WM_MBUTTONUP || card_close));
                 }
             });
             if let Some((target, close_target)) = action {
@@ -376,6 +402,44 @@ fn inside(rect: RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
+/// The icon a window shows in the taskbar: asked of the window first, then its
+/// class, then the generic application icon. These handles are borrowed from
+/// the source process or shared, so they are never destroyed here.
+fn window_icon(hwnd: HWND) -> isize {
+    unsafe {
+        let mut icon = 0usize;
+        for which in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            icon = 0;
+            let sent = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(which as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                120,
+                Some(&mut icon),
+            );
+            if sent.0 == 0 {
+                // Hung or elevated: asking again only adds another timeout;
+                // the class icon below costs nothing.
+                break;
+            }
+            if icon != 0 {
+                return icon as isize;
+            }
+        }
+        let big = GetClassLongPtrW(hwnd, GCLP_HICON);
+        if big != 0 {
+            return big as isize;
+        }
+        let small = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+        if small != 0 {
+            return small as isize;
+        }
+        LoadIconW(None, IDI_APPLICATION).map_or(0, |i| i.0 as isize)
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -411,6 +475,60 @@ unsafe fn paint(hwnd: HWND) {
                 &mut close_rect,
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
+            // Cards whose source cannot be thumbnailed are drawn here: a 16:9
+            // plate with the app icon, its title, and a close × in the corner.
+            for card in preview.cards.iter().filter(|c| c.fallback) {
+                let card_w = card.bounds.right - card.bounds.left;
+                let card_h = card.bounds.bottom - card.bounds.top;
+                let plate = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00262626));
+                if !plate.0.is_null() {
+                    let _ = FillRect(hdc, &card.bounds, plate);
+                    let _ = DeleteObject(HGDIOBJ(plate.0));
+                }
+                if card.icon != 0 {
+                    let px = ((card_h.min(card_w) as f32 * 0.38).round() as i32).clamp(20, 64);
+                    let cx = card.bounds.left + card_w / 2;
+                    let cy = card.bounds.top + card_h / 2 - (card_h as f32 * 0.10) as i32;
+                    let _ = DrawIconEx(
+                        hdc,
+                        cx - px / 2,
+                        cy - px / 2,
+                        HICON(card.icon as *mut _),
+                        px,
+                        px,
+                        0,
+                        HBRUSH::default(),
+                        DI_NORMAL,
+                    );
+                }
+                let mut title: Vec<u16> = card.title.encode_utf16().collect();
+                let mut title_rect = RECT {
+                    left: card.bounds.left + 8,
+                    top: card.bounds.bottom - (card_h / 3).max(18),
+                    right: card.bounds.right - 8,
+                    bottom: card.bounds.bottom - 5,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut title,
+                    &mut title_rect,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                let spot = ((16.0 * preview.scale).round() as i32).max(12);
+                let mut mark: Vec<u16> = "×".encode_utf16().collect();
+                let mut mark_rect = RECT {
+                    left: card.bounds.right - spot - 8,
+                    top: card.bounds.top + 8,
+                    right: card.bounds.right - 8,
+                    bottom: card.bounds.top + 8 + spot,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut mark,
+                    &mut mark_rect,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
         }
     });
     let _ = EndPaint(hwnd, &ps);

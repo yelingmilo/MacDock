@@ -361,13 +361,13 @@ impl Shell {
                     continue;
                 }
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-                let app_win = ex & WS_EX_APPWINDOW.0 != 0;
-                let owned = GetWindow(h, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false);
-                if ex & WS_EX_TOOLWINDOW.0 != 0
-                    || ex & WS_EX_NOACTIVATE.0 != 0
-                    || ex & WS_EX_TRANSPARENT.0 != 0
-                    || (!app_win && owned)
-                {
+                // A tool window is a utility overlay, not an app window. Nothing
+                // else in the extended style disqualifies a window: UWP frames
+                // (ApplicationFrameHost), owned dialogs, layered panels and
+                // windows that merely refuse activation are all real windows,
+                // and dropping them left apps like Arke and Argus with no
+                // preview at all.
+                if ex & WS_EX_TOOLWINDOW.0 != 0 {
                     continue;
                 }
                 let mut cloaked = 0u32;
@@ -392,9 +392,9 @@ impl Shell {
                 }
                 if exe_name(pid).is_some_and(|exe| {
                     let exe = exe.to_ascii_lowercase();
-                    exe.ends_with("quicklook.exe")
-                        || exe.ends_with("quicker.exe")
-                        || exe.ends_with("argus.exe")
+                    // Their floating overlays are transient chrome, not windows
+                    // to preview; Argus itself is a normal app and stays.
+                    exe.ends_with("quicklook.exe") || exe.ends_with("quicker.exe")
                 }) {
                     continue;
                 }
