@@ -66,7 +66,14 @@ impl Slideshow {
     }
 
     fn refresh_entries(&mut self, cfg: &Config) {
-        let signature = format!("{}|{}", cfg.wallpaper_source, cfg.wallpaper_selected.join("\n"));
+        // the flag is part of it: "Clear" then "Select All" leaves the list empty both times, but
+        // between them the set goes from nothing to everything
+        let signature = format!(
+            "{}|{}|{}",
+            cfg.wallpaper_source,
+            cfg.wallpaper_custom_selection,
+            cfg.wallpaper_selected.join("\n")
+        );
         if signature != self.source_signature {
             self.entries = selected_entries(cfg);
             self.source_signature = signature;
@@ -146,14 +153,51 @@ pub fn list_entries(source: &str) -> Vec<String> {
     }
 }
 
-fn selected_entries(cfg: &Config) -> Vec<String> {
+/// The pictures the slideshow actually rotates: everything in the source, or the checked ones.
+pub fn selected_entries(cfg: &Config) -> Vec<String> {
     let all = list_entries(&cfg.wallpaper_source);
-    if cfg.wallpaper_selected.is_empty() {
-        all
+    if !cfg.wallpaper_custom_selection {
+        return all;
+    }
+    all.into_iter()
+        .filter(|entry| cfg.wallpaper_selected.iter().any(|s| s == entry))
+        .collect()
+}
+
+/// True when `entry` is in the slideshow: everything while the custom flag is off, only the
+/// checked pictures while it is on. Settings draws its checkboxes from here and the slideshow
+/// builds its list from here, so the two can never disagree.
+pub fn is_entry_selected(cfg: &Config, entry: &str) -> bool {
+    !cfg.wallpaper_custom_selection || cfg.wallpaper_selected.iter().any(|s| s == entry)
+}
+
+/// Every picture in the source is in the slideshow again (the list is redundant while the flag is off).
+pub fn apply_select_all(cfg: &mut Config) {
+    cfg.wallpaper_custom_selection = false;
+    cfg.wallpaper_selected.clear();
+}
+
+/// Nothing is in the slideshow: the list is empty and the flag is on, which is what "custom" means
+/// anyway, so no separate "none" state is needed.
+pub fn apply_clear(cfg: &mut Config) {
+    cfg.wallpaper_custom_selection = true;
+    cfg.wallpaper_selected.clear();
+}
+
+/// Flip one picture. The first click while "all" is on records every other picture instead of
+/// emptying the list, so turning one off starts from "everything except this one".
+pub fn apply_toggle(cfg: &mut Config, entry: &str) {
+    if !cfg.wallpaper_custom_selection {
+        let mut all = list_entries(&cfg.wallpaper_source);
+        all.retain(|s| s != entry);
+        cfg.wallpaper_selected = all;
+        cfg.wallpaper_custom_selection = true;
+        return;
+    }
+    if cfg.wallpaper_selected.iter().any(|s| s == entry) {
+        cfg.wallpaper_selected.retain(|s| s != entry);
     } else {
-        all.into_iter()
-            .filter(|entry| cfg.wallpaper_selected.iter().any(|s| s == entry))
-            .collect()
+        cfg.wallpaper_selected.push(entry.to_string());
     }
 }
 
@@ -302,13 +346,14 @@ pub fn detect_live_wallpaper() -> Option<&'static str> {
             unsafe extern "system" fn collect_child(child: HWND, found: LPARAM) -> BOOL {
                 let state = &mut *(found.0 as *mut Option<&'static str>);
                 if state.is_some() {
-                    return true.into();
+                    return false.into();
                 }
                 let pid = crate::shell::window_pid(child);
                 if let Some(name) = crate::shell::exe_name(pid) {
                     *state = live_name(&name);
                 }
-                if state.is_some() { true.into() } else { false.into() }
+                // keep enumerating until one host matches, then stop (true = continue, false = stop)
+                BOOL::from(state.is_none())
             }
             let mut found_local = *state;
             let _ = EnumChildWindows(hwnd, Some(collect_child), LPARAM(&mut found_local as *mut Option<&'static str> as isize));
@@ -364,10 +409,10 @@ pub mod thumbs {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-    /// Thumbnail size: 16:9, the shape of a screen (160 × 90 × 4 B = 56 KB each).
-    pub const W: u32 = 160;
-    pub const H: u32 = 90;
-    /// Thumbnails kept decoded at once: 48 × 56 KB = 2.6 MB.
+    /// Thumbnail size: 16:9, the shape of a card (144 × 81 × 4 B = 46 KB each).
+    pub const W: u32 = 144;
+    pub const H: u32 = 81;
+    /// Thumbnails kept decoded at once: 48 × 46 KB = 2.2 MB.
     const CAP: usize = 48;
 
     /// A wallpaper entry's thumbnail key: changing the source folder invalidates every picture in it.
@@ -567,6 +612,11 @@ pub mod thumbs {
             Some(pm)
         }
 
+        /// Whether this picture is already decoded (no request, no freshening).
+        pub fn contains(&self, key: u64) -> bool {
+            self.mem.contains_key(&key)
+        }
+
         /// Ask for the thumbnails of `items` (the cards the grid can see) that are not decoded yet.
         pub fn want(&mut self, source: &str, items: &[(u64, String)]) {
             let mut fresh = Vec::new();
@@ -602,7 +652,7 @@ pub mod thumbs {
         }
 
         /// Pick up whatever the worker finished; the dock repaints when this is true.
-    pub fn poll(&mut self) -> bool {
+        pub fn poll(&mut self) -> bool {
             let mut got = false;
             while let Ok(msg) = self.rx.try_recv() {
                 match msg {
@@ -663,5 +713,109 @@ pub mod thumbs {
             assert_ne!(key(r"C:\a", "x.png"), key(r"C:\b", "x.png"));
             assert_ne!(key(r"C:\a", "x.png"), key(r"C:\a", "y.png"));
         }
+    }
+}
+
+thread_local! {
+    /// The settings grid's pictures, on the thread that draws it: one worker thread, at most 48
+    /// decoded thumbnails, all of it dropped when the window closes (dropping the sender also ends
+    /// the worker, so a closed Settings leaves nothing behind).
+    static THUMBS: std::cell::RefCell<Option<thumbs::Cache>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_thumbs<R>(f: impl FnOnce(&mut thumbs::Cache) -> R) -> R {
+    THUMBS.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(thumbs::Cache::new());
+        }
+        f(slot.borrow_mut().as_mut().expect("the cache was just created"))
+    })
+}
+
+/// The window the worker pokes with `WM_FLY_DATA` when a picture is ready.
+pub fn thumb_sink(hwnd: isize) {
+    with_thumbs(|c| c.set_hwnd(hwnd));
+}
+
+/// A 144 × 81 preview of `entry`, decoded on the background worker (one at a time, LRU 48).
+/// `None` means "not decoded yet": the first call queues the work and the worker wakes the
+/// settings window when it lands, so a later repaint finds it here.
+pub fn thumbnail(source: &str, entry: &str) -> Option<tiny_skia::Pixmap> {
+    let key = thumbs::key(source, entry);
+    with_thumbs(|c| {
+        c.poll();
+        if !c.contains(key) {
+            c.want(source, &[(key, entry.to_string())]);
+            return None;
+        }
+        let pm = c.get(key)?;
+        let size = tiny_skia::IntSize::from_wh(pm.width(), pm.height())?;
+        tiny_skia::Pixmap::from_vec(pm.data().to_vec(), size)
+    })
+}
+
+/// Drain what the worker finished since the last call; true when at least one picture landed (the
+/// settings page then repaints and finds it through [`thumbnail`]).
+pub fn thumbnail_pump() -> bool {
+    with_thumbs(|c| c.poll())
+}
+
+/// The settings window closed: drop every decoded picture and stop the worker.
+pub fn clear_thumb_cache() {
+    THUMBS.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn config_with(source: &str) -> Config {
+        let mut c = Config::default();
+        c.wallpaper_source = source.to_string();
+        c
+    }
+
+    /// The three operations on the "all / custom" flag, and the invariant that the grid and the
+    /// slideshow read the same state out of it.
+    #[test]
+    fn custom_selection_round_trips() {
+        let dir = std::env::temp_dir().join(format!("macdock-selection-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("make the folder");
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(dir.join(name), b"x").expect("write a picture");
+        }
+        let source = dir.to_string_lossy().into_owned();
+        let full = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let mut c = config_with(&source);
+        assert_eq!(selected_entries(&c).len(), 3, "everything by default");
+        assert!(is_entry_selected(&c, &full("b.png")));
+
+        // one card off: the first click records every other picture
+        apply_toggle(&mut c, &full("b.png"));
+        assert!(c.wallpaper_custom_selection);
+        assert_eq!(c.wallpaper_selected.len(), 2);
+        assert!(!is_entry_selected(&c, &full("b.png")));
+        assert!(is_entry_selected(&c, &full("a.png")));
+        assert_eq!(selected_entries(&c).len(), 2);
+
+        // a second click on the same card puts it back, still as an explicit list
+        apply_toggle(&mut c, &full("b.png"));
+        assert_eq!(c.wallpaper_selected.len(), 3);
+        assert!(is_entry_selected(&c, &full("b.png")));
+
+        // none, then everything again
+        apply_clear(&mut c);
+        assert!(c.wallpaper_custom_selection);
+        assert!(c.wallpaper_selected.is_empty());
+        assert!(selected_entries(&c).is_empty());
+        assert!(!is_entry_selected(&c, &full("a.png")));
+        apply_select_all(&mut c);
+        assert!(!c.wallpaper_custom_selection);
+        assert!(c.wallpaper_selected.is_empty());
+        assert_eq!(selected_entries(&c), vec![full("a.png"), full("b.png"), full("c.png")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -476,30 +476,25 @@ impl App {
                 return true;
             }
             Change::WallpaperSource(path) => {
-                self.dock.update_config(|c| c.wallpaper_source = path);
+                // a new source starts with every picture in it, the same state the settings panel
+                // just put its own copy into
+                self.dock.update_config(|c| {
+                    c.wallpaper_source = path;
+                    wallpaper::apply_select_all(c);
+                });
             }
             Change::WallpaperNext => {
                 let cfg = self.dock.config().clone();
                 self.wallpaper.next(&cfg);
             }
             Change::WallpaperSelectAll => {
-                self.dock.update_config(|c| c.wallpaper_selected.clear());
+                self.dock.update_config(wallpaper::apply_select_all);
             }
             Change::WallpaperClear => {
-                let entries = wallpaper::list_entries(&self.dock.config().wallpaper_source);
-                self.dock.update_config(|c| c.wallpaper_selected = entries);
+                self.dock.update_config(wallpaper::apply_clear);
             }
             Change::WallpaperToggle(entry) => {
-                self.dock.update_config(|c| {
-                    if c.wallpaper_selected.is_empty() {
-                        let all = wallpaper::list_entries(&c.wallpaper_source);
-                        c.wallpaper_selected = all.into_iter().filter(|s| s != &entry).collect();
-                    } else if c.wallpaper_selected.iter().any(|s| s == &entry) {
-                        c.wallpaper_selected.retain(|s| s != &entry);
-                    } else {
-                        c.wallpaper_selected.push(entry.clone());
-                    }
-                });
+                self.dock.update_config(|c| wallpaper::apply_toggle(c, &entry));
             }
             Change::Set(k, v, d) => {
                 done = d;

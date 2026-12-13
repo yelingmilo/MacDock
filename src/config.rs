@@ -7,6 +7,9 @@ pub struct Config {
     pub wallpaper_enabled: bool,
     pub wallpaper_source: String,
     pub wallpaper_selected: Vec<String>,
+    /// Checkbox mode: while off every picture in the source is in the slideshow and the list stays
+    /// empty; turning a card off records the remaining ones explicitly and flips this on.
+    pub wallpaper_custom_selection: bool,
     pub wallpaper_interval_mins: u32,
     pub wallpaper_shuffle: bool,
     pub wallpaper_force_override: bool,
@@ -274,6 +277,7 @@ impl Default for Config {
             wallpaper_enabled: false,
             wallpaper_source: String::new(),
             wallpaper_selected: Vec::new(),
+            wallpaper_custom_selection: false,
             wallpaper_interval_mins: 30,
             wallpaper_shuffle: true,
             wallpaper_force_override: false,
@@ -342,11 +346,12 @@ impl Config {
         b("WallpaperEnabled", &mut c.wallpaper_enabled);
         b("WallpaperShuffle", &mut c.wallpaper_shuffle);
         b("WallpaperForceOverride", &mut c.wallpaper_force_override);
+        b("WallpaperCustomSelection", &mut c.wallpaper_custom_selection);
         if let Some(s) = v.remove("WallpaperSource").and_then(|x| x.as_str().map(String::from)) {
             c.wallpaper_source = s;
         }
         if let Some(n) = v.remove("WallpaperIntervalMins").and_then(|x| x.as_u64()) {
-            c.wallpaper_interval_mins = match n { 5 | 15 | 30 | 60 => n as u32, _ => 30 };
+            c.wallpaper_interval_mins = match n { 1 | 5 | 15 | 30 | 60 => n as u32, _ => 30 };
         }
         if let Some(Value::Array(a)) = v.remove("WallpaperSelected") {
             c.wallpaper_selected = a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect();
@@ -474,6 +479,7 @@ impl Config {
             "WallpaperEnabled": self.wallpaper_enabled,
             "WallpaperSource": self.wallpaper_source,
             "WallpaperSelected": self.wallpaper_selected,
+            "WallpaperCustomSelection": self.wallpaper_custom_selection,
             "WallpaperIntervalMins": self.wallpaper_interval_mins,
             "WallpaperShuffle": self.wallpaper_shuffle,
             "WallpaperForceOverride": self.wallpaper_force_override,

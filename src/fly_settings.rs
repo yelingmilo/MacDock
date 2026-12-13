@@ -185,7 +185,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             return changed;
         }
         Key::WallpaperInterval => {
-            const INTERVALS: [u32; 4] = [5, 15, 30, 60];
+            // the minutes live in the config, so the option order here is free to change
             let interval = INTERVALS[(v.round() as usize).min(INTERVALS.len() - 1)];
             let changed = c.wallpaper_interval_mins != interval;
             c.wallpaper_interval_mins = interval;
@@ -284,11 +284,17 @@ const ID_LANGUAGE: u32 = 113;
 const ID_FONT: u32 = 114;
 const ID_WALLPAPER_FOLDER: u32 = 130;
 const ID_WALLPAPER_ZIP: u32 = 131;
+/// Minutes offered by the interval choice, in the order the row shows them.
+const INTERVALS: [u32; 5] = [1, 5, 15, 30, 60];
 const ID_WALLPAPER_ALL: u32 = 132;
 const ID_WALLPAPER_CLEAR: u32 = 133;
 const ID_WALLPAPER_NEXT: u32 = 134;
+const ID_WALLPAPER_PREV: u32 = 150;
+const ID_WALLPAPER_NEXT_PAGE: u32 = 151;
 /// one per wallpaper card: 1000 + its index in the list
 const ID_WALLPAPER_ENTRY: u32 = 1000;
+/// the grid is 3 × 3 cards, one page at a time
+const WALLPAPER_PAGE_SIZE: usize = 9;
 
 const W: f32 = 700.0;
 const COL_GAP: f32 = 22.0;
@@ -387,9 +393,9 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         }
         6 => {
             v.push(("Wallpaper", vec![
-                Row::Switch(Key::WallpaperEnabled, "Enable wallpaper slideshow"),
-                Row::Choice(Key::WallpaperInterval, "Interval", &["5 min", "15 min", "30 min", "60 min"]),
-                Row::Switch(Key::WallpaperShuffle, "Shuffle images"),
+                Row::Switch(Key::WallpaperEnabled, "Use MacDock wallpaper slideshow"),
+                Row::Choice(Key::WallpaperInterval, "Interval", &["1 min", "5 min", "15 min", "30 min", "60 min"]),
+                Row::Switch(Key::WallpaperShuffle, "Shuffle (off: list order)"),
                 Row::Switch(Key::WallpaperForceOverride, "Force override dynamic wallpaper"),
             ]));
             let live = crate::wallpaper::detect_live_wallpaper();
@@ -431,8 +437,8 @@ pub struct Settings {
     confirm_reset: bool,
     /// the sidebar page shown
     pane: usize,
-    /// the wallpaper grid's pictures, decoded a visible page at a time
-    thumbs: crate::wallpaper::thumbs::Cache,
+    /// the page of the wallpaper grid on screen
+    wallpaper_page: usize,
     /// the part of the panel on screen (top, height in DIPs), so only the cards in it are decoded
     view: (f32, f32),
 }
@@ -444,7 +450,7 @@ impl Settings {
             started: restart_state(cfg),
             confirm_reset: false,
             pane: 0,
-            thumbs: crate::wallpaper::thumbs::Cache::new(),
+            wallpaper_page: 0,
             view: (0.0, 900.0),
         }
     }
@@ -691,7 +697,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::WallpaperEnabled => b(c.wallpaper_enabled),
         Key::WallpaperShuffle => b(c.wallpaper_shuffle),
         Key::WallpaperForceOverride => b(c.wallpaper_force_override),
-        Key::WallpaperInterval => match c.wallpaper_interval_mins { 5 => 0.0, 15 => 1.0, 60 => 3.0, _ => 2.0 },
+        Key::WallpaperInterval => match c.wallpaper_interval_mins { 1 => 0.0, 5 => 1.0, 15 => 2.0, 60 => 4.0, _ => 3.0 },
     }
 }
 
@@ -798,15 +804,15 @@ impl Content for Settings {
     }
 
     fn opened(&mut self, hwnd: isize) {
-        self.thumbs.set_hwnd(hwnd);
+        crate::wallpaper::thumb_sink(hwnd);
     }
 
     fn closing(&mut self) {
-        self.thumbs.clear();
+        crate::wallpaper::clear_thumb_cache();
     }
 
     fn data(&mut self) {
-        self.thumbs.poll();
+        crate::wallpaper::thumbnail_pump();
     }
 
     fn visible(&mut self, top: f32, height: f32) {
@@ -874,6 +880,16 @@ impl Content for Settings {
                 }
                 y += 40.0;
             }
+            6 if !self.cfg.wallpaper_enabled => {
+                // Off means Windows (or Wallpaper Engine, Lively, …) owns the wallpaper: one clear
+                // sentence instead of a source picker and a grid nobody can use from here.
+                let hint = crate::i18n::fmt!(
+                    "Wallpaper is managed by Windows or an external app such as Wallpaper Engine, so the MacDock slideshow is off. Turn the switch above on to rotate your own pictures.",
+                    "当前由外部壁纸软件（如 Wallpaper Engine）或 Windows 系统管理壁纸，MacDock 壁纸轮播已完全关闭。如需轮播自己的图片，请打开上方的开关。"
+                );
+                ui.text_wrap(x + 4.0, y, &hint, 12.0, 400, white(0x9A), pw - 8.0);
+                y += ui.wrapped_lines(&hint, 12.0, 400, pw - 8.0).len() as f32 * ui.line_h(12.0, 400) + 8.0;
+            }
             6 => {
                 let source = if self.cfg.wallpaper_source.is_empty() {
                     t("No wallpaper source selected").to_string()
@@ -892,51 +908,77 @@ impl Content for Settings {
                 button(ui, ID_WALLPAPER_CLEAR, x + bw2 + 10.0, y, bw2, t("Clear"), false);
                 y += 40.0;
                 let entries = crate::wallpaper::list_entries(&self.cfg.wallpaper_source);
+                let total = entries.len();
+                if total > 0 {
+                    // "12 of 240 selected" — the slider counts what the slideshow will actually use
+                    let selected_count = if self.cfg.wallpaper_custom_selection {
+                        // one hash pass, not one linear scan per picture: a folder of two thousand
+                        // cards is still drawn every time the mouse moves
+                        let picked: std::collections::HashSet<&str> =
+                            self.cfg.wallpaper_selected.iter().map(String::as_str).collect();
+                        entries.iter().filter(|e| picked.contains(e.as_str())).count()
+                    } else {
+                        total
+                    };
+                    let count = crate::i18n::fmt!("{} of {} selected", "已选 {} / {} 张", selected_count, total);
+                    ui.text_mid(x + 4.0, y + 6.0, &count, 11.5, 400, white(0x99), pw - 8.0);
+                    y += 22.0;
+                }
                 if entries.is_empty() {
                     y += ui.text_wrap(x + 4.0, y, t("Choose a folder or a ZIP to see the pictures in it."), 11.5, 400, white(0x80), pw - 8.0) + 6.0;
                 } else {
-                    // a grid of screen-shaped cards: 4 columns when the panel is wide, else 3
-                    let cols = if pw >= 560.0 { 4usize } else { 3usize };
-                    let gap = 10.0;
-                    let card_w = ((pw - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-                    let img_h = (card_w * 9.0 / 16.0).round();
-                    let card_h = img_h + 22.0;
-                    let source = self.cfg.wallpaper_source.clone();
-                    let all = self.cfg.wallpaper_selected.is_empty();
+                    // 3 × 3 screen-shaped cards per page
+                    let pages = total.div_ceil(WALLPAPER_PAGE_SIZE).max(1);
+                    self.wallpaper_page = self.wallpaper_page.min(pages - 1);
+                    let first = self.wallpaper_page * WALLPAPER_PAGE_SIZE;
+                    let gap = 8.0;
+                    let card_w = (pw - 16.0) / 3.0;
+                    let img_h = (card_w - 8.0) * 9.0 / 16.0;
+                    let card_h = 98.0;
                     let (vt, vh) = self.view;
-                    let mut need: Vec<(u64, String)> = Vec::new();
-                    for (i, entry) in entries.iter().enumerate() {
-                        let cx = x + (i % cols) as f32 * (card_w + gap);
-                        let cy = y + (i / cols) as f32 * (card_h + gap);
-                        let selected = all || self.cfg.wallpaper_selected.iter().any(|s| s == entry);
-                        let hov = ui.hit(ID_WALLPAPER_ENTRY + i as u32, cx, cy, card_w, card_h);
+                    let end = (first + WALLPAPER_PAGE_SIZE).min(entries.len());
+                    let page = &entries[first.min(end)..end];
+                    for (slot, entry) in page.iter().enumerate() {
+                        let cx = x + (slot % 3) as f32 * (card_w + gap);
+                        let cy = y + (slot / 3) as f32 * (card_h + gap);
+                        let selected = crate::wallpaper::is_entry_selected(&self.cfg, entry);
+                        let hov = ui.hit(ID_WALLPAPER_ENTRY + slot as u32, cx, cy, card_w, card_h);
                         // only the pictures the panel can actually show are worth decoding
                         let seen = cy + card_h >= vt - 80.0 && cy <= vt + vh + 80.0;
-                        ui.fill(cx, cy, card_w, card_h, 9.0, white(if selected { 0x24 } else if hov { 0x1C } else { 0x12 }));
-                        let key = crate::wallpaper::thumbs::key(&source, entry);
-                        match self.thumbs.get(key) {
-                            Some(pm) => ui.image_rounded(&pm, cx, cy, card_w, img_h, (cx, cy, card_w, img_h), 9.0),
-                            None => {
-                                ui.fill(cx, cy, card_w, img_h, 9.0, white(0x1A));
-                                if seen {
-                                    need.push((key, entry.clone()));
-                                }
+                        let bg = white(if selected { 0x1E } else if hov { 0x16 } else { 0x10 });
+                        ui.fill(cx, cy, card_w, card_h, 9.0, bg);
+                        if seen {
+                            match crate::wallpaper::thumbnail(&self.cfg.wallpaper_source, entry) {
+                                Some(pm) => ui.image_rounded(&pm, cx + 4.0, cy + 4.0, card_w - 8.0, img_h, (cx + 4.0, cy + 4.0, card_w - 8.0, img_h), 7.0),
+                                None => ui.fill(cx + 4.0, cy + 4.0, card_w - 8.0, img_h, 7.0, white(0x1A)),
                             }
+                        } else {
+                            ui.fill(cx + 4.0, cy + 4.0, card_w - 8.0, img_h, 7.0, white(0x1A));
                         }
                         let name = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
-                        ui.text_mid(cx + 6.0, cy + img_h + 11.0, name, 10.5, 400, white(0xC8), card_w - 12.0);
+                        ui.text_mid(cx + 6.0, cy + card_h - 8.0, name, 10.0, 400, white(0xC8), card_w - 12.0);
                         if selected {
                             ui.outline(cx - 1.0, cy - 1.0, card_w + 2.0, card_h + 2.0, 10.0, 2.0, ACCENT4);
                             ui.circle(cx + card_w - 11.0, cy + 11.0, 8.0, ACCENT4);
                             ui.glyph(cx + card_w - 11.0, cy + 11.0, '\u{E73E}', 9.0, white(0xFF));
-                        } else if hov {
-                            ui.outline(cx - 1.0, cy - 1.0, card_w + 2.0, card_h + 2.0, 10.0, 1.0, white(0x44));
+                        } else {
+                            // never selected: a calm outline and an empty ring, so the selected ones
+                            // stay the only thing carrying weight
+                            ui.outline(cx, cy, card_w, card_h, 9.0, 1.0, white(if hov { 0x44 } else { 0x2A }));
+                            ui.circle(cx + card_w - 12.0, cy + 12.0, 8.0, white(0x50));
+                            ui.circle(cx + card_w - 12.0, cy + 12.0, 6.0, bg);
                         }
                     }
-                    if !need.is_empty() {
-                        self.thumbs.want(&source, &need);
-                    }
-                    y += entries.len().div_ceil(cols) as f32 * (card_h + gap);
+                    let rows = page.len().div_ceil(3).max(1) as f32;
+                    y += rows * (card_h + gap) + 4.0;
+                    // pager: nine pictures a page, so a folder of two hundred stays two clicks deep
+                    let bw3 = 88.0;
+                    button(ui, ID_WALLPAPER_PREV, x, y, bw3, t("Previous"), false);
+                    let label = crate::i18n::fmt!("Page {} of {}", "第 {} / {} 页", self.wallpaper_page + 1, pages);
+                    let lw = ui.text_w(&label, 11.5, 400);
+                    ui.text_mid(x + (pw - lw) / 2.0, y + 15.0, &label, 11.5, 400, white(0x99), 0.0);
+                    button(ui, ID_WALLPAPER_NEXT_PAGE, x + pw - bw3, y, bw3, t("Next Page"), false);
+                    y += 40.0;
                 }
             }
             _ => {}
@@ -960,7 +1002,8 @@ impl Content for Settings {
         if id == ID_WALLPAPER_FOLDER {
             if let Some(path) = crate::shell::pick_wallpaper_folder(owner) {
                 self.cfg.wallpaper_source = path.clone();
-                self.cfg.wallpaper_selected.clear();
+                crate::wallpaper::apply_select_all(&mut self.cfg);
+                self.wallpaper_page = 0;
                 push(Ev::Settings(Change::WallpaperSource(path)));
             }
             return Cmd::None;
@@ -968,7 +1011,8 @@ impl Content for Settings {
         if id == ID_WALLPAPER_ZIP {
             if let Some(path) = crate::shell::pick_wallpaper_zip(owner) {
                 self.cfg.wallpaper_source = path.clone();
-                self.cfg.wallpaper_selected.clear();
+                crate::wallpaper::apply_select_all(&mut self.cfg);
+                self.wallpaper_page = 0;
                 push(Ev::Settings(Change::WallpaperSource(path)));
             }
             return Cmd::None;
@@ -1047,12 +1091,22 @@ impl Content for Settings {
                 reset_animations(&mut self.cfg);
                 push(Ev::Settings(Change::ResetAnimations));
             }
-            ID_WALLPAPER_ALL => push(Ev::Settings(Change::WallpaperSelectAll)),
-            ID_WALLPAPER_CLEAR => push(Ev::Settings(Change::WallpaperClear)),
+            ID_WALLPAPER_ALL => {
+                crate::wallpaper::apply_select_all(&mut self.cfg);
+                push(Ev::Settings(Change::WallpaperSelectAll));
+            }
+            ID_WALLPAPER_CLEAR => {
+                crate::wallpaper::apply_clear(&mut self.cfg);
+                push(Ev::Settings(Change::WallpaperClear));
+            }
             ID_WALLPAPER_NEXT => push(Ev::Settings(Change::WallpaperNext)),
-            _ if id >= ID_WALLPAPER_ENTRY => {
-                let i = (id - ID_WALLPAPER_ENTRY) as usize;
-                if let Some(entry) = crate::wallpaper::list_entries(&self.cfg.wallpaper_source).get(i).cloned() {
+            ID_WALLPAPER_PREV => self.wallpaper_page = self.wallpaper_page.saturating_sub(1),
+            ID_WALLPAPER_NEXT_PAGE => self.wallpaper_page += 1,
+            _ if (ID_WALLPAPER_ENTRY..ID_WALLPAPER_ENTRY + WALLPAPER_PAGE_SIZE as u32).contains(&id) => {
+                // the nine cards on this page, in the same order the grid drew them
+                let idx = self.wallpaper_page * WALLPAPER_PAGE_SIZE + (id - ID_WALLPAPER_ENTRY) as usize;
+                if let Some(entry) = crate::wallpaper::list_entries(&self.cfg.wallpaper_source).get(idx).cloned() {
+                    crate::wallpaper::apply_toggle(&mut self.cfg, &entry);
                     push(Ev::Settings(Change::WallpaperToggle(entry)));
                 }
             }
@@ -1203,5 +1257,50 @@ mod tests {
             }
         }
         crate::i18n::set("en");
+    }
+
+    /// Render the wallpaper pane to target/pane6.png and target/pane6_off.png
+    /// (cargo test pane_six_snapshot -- --ignored), to check the grid and the "off" state by eye.
+    #[test]
+    #[ignore]
+    fn pane_six_snapshot() {
+        let dir = std::env::temp_dir().join(format!("macdock-pane6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("make the folder");
+        let (iw, ih) = (640u32, 360u32);
+        for i in 0..10u32 {
+            let mut px = vec![0u8; (iw * ih * 4) as usize];
+            for (n, p) in px.chunks_mut(4).enumerate() {
+                let x = (n as u32 % iw) as u32;
+                let y = (n as u32 / iw) as u32;
+                p.copy_from_slice(&[
+                    (x / 2 + i * 20) as u8,
+                    (y / 3 + i * 10) as u8,
+                    (200u32.saturating_sub(i * 15)) as u8,
+                    255,
+                ]);
+            }
+            let path = dir.join(format!("{i:02}.png"));
+            assert!(crate::gfx::save_png(path.to_str().expect("utf-8 path"), iw, ih, &px));
+        }
+        let mut c = Config::default();
+        c.wallpaper_enabled = true;
+        c.wallpaper_source = dir.to_string_lossy().into_owned();
+        crate::gfx::set_interface_font(&c.interface_font);
+        let mut s = Settings::new(&c);
+        s.pane = 6;
+        // the first pass queues the pictures, the second draws whatever the worker finished
+        let _ = crate::flyout::snapshot(&mut s, 1.0);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let (w, h, px) = crate::flyout::snapshot(&mut s, 1.0);
+        let path = format!(r"{}\target\pane6.png", env!("CARGO_MANIFEST_DIR"));
+        assert!(crate::gfx::save_png(&path, w, h, &px));
+
+        // the "off" state: one sentence, no picker, no grid
+        s.cfg.wallpaper_enabled = false;
+        let (w, h, px) = crate::flyout::snapshot(&mut s, 1.0);
+        let path = format!(r"{}\target\pane6_off.png", env!("CARGO_MANIFEST_DIR"));
+        assert!(crate::gfx::save_png(&path, w, h, &px));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
