@@ -182,3 +182,22 @@ pub fn restore(force: bool) {
     }
     HIDDEN.set(false);
 }
+
+/// Read the native taskbar state saved before hiding it.
+pub fn original_state() -> isize {
+    ORIGINAL.get()
+}
+
+/// Restore the taskbar to a state saved by another process.
+pub fn restore_exact(orig_state: isize) {
+    unwatch();
+    let Some((main, _)) = main_bar() else { return };
+    unsafe {
+        let mut d = data(main, orig_state);
+        appbar_message(ABM_SETSTATE, &mut d);
+        for b in bars() {
+            let _ = ShowWindow(b, SW_SHOW);
+        }
+    }
+    HIDDEN.set(false);
+}

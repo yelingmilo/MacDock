@@ -49,6 +49,7 @@ mod fly_widgets;
 mod hang;
 mod winkey;
 mod wireless;
+mod watchdog;
 
 use std::cell::RefCell;
 
@@ -224,6 +225,9 @@ impl App {
             widgets::pause(on);
             if let Some(b) = self.bar.as_mut() {
                 b.set_hidden(on);
+            }
+            if on {
+                gfx::trim_ui_d3d();
             }
             if !on {
                 taskbar::keep_hidden(); // Explorer re-shows it as the fullscreen app leaves
@@ -769,6 +773,13 @@ fn foreground_fullscreen_rect() -> Option<RECT> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 4 && args[1] == "--watchdog" {
+        if let (Ok(pid), Ok(orig_state)) = (args[2].parse::<u32>(), args[3].parse::<isize>()) {
+            watchdog::run(pid, orig_state);
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "--restore") {
         // escape hatch if the dock was killed while the taskbar was hidden
         taskbar::restore(true);
@@ -832,9 +843,12 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
     }
-    if cfg.hide_taskbar {
+    let watchdog = if cfg.hide_taskbar {
         taskbar::hide();
-    }
+        watchdog::WatchdogGuard::spawn(taskbar::original_state())
+    } else {
+        None
+    };
     let hwnd = dock::create_window();
     dropfiles::register(hwnd);
     let genie = cfg.genie.then(genie::Genie::new);
@@ -964,6 +978,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         app.dock.shutdown();
         dropfiles::unregister(hwnd);
         taskbar::restore(false);
+        if let Some(w) = &watchdog {
+            w.mark_clean_exit();
+        }
         let _ = DestroyWindow(hwnd);
     }
     // Our own clean-up is done (taskbar back, AppBars removed, config saved as it changed), so end here without the
