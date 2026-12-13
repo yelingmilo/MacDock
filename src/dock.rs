@@ -47,6 +47,9 @@ const TIMER_SNOW: usize = 9;
 const TIMER_PREVIEW: usize = 11;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
 const BACKDROP_FPS: f64 = 30.0;
+/// How close the pointer must get before the live glass is worth capturing at all; it keeps capturing while the
+/// pointer is on its way to the plate, and cools down a few seconds after it leaves.
+const GLASS_MARGIN: i32 = 150;
 const ABN_POSCHANGED: usize = 1;
 const ABN_FULLSCREENAPP: usize = 2;
 const HSHELL_FLASH: usize = 0x8006;
@@ -1663,6 +1666,47 @@ impl Dock {
         }
     }
 
+    /// Whether the pointer is near the plate (screen pixels): only then is the live glass worth its memory.
+    fn glass_hot(&self) -> bool {
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
+            return false;
+        }
+        p.x >= r.left - GLASS_MARGIN && p.x <= r.right + GLASS_MARGIN && p.y >= r.top - GLASS_MARGIN && p.y <= r.bottom + GLASS_MARGIN
+    }
+
+    /// Two cheap calls per frame, no capture: visiting the plate brings the live glass up, leaving it drops the
+    /// captures a few seconds later. Nothing here runs while the dock is hidden.
+    fn glass_tick(&mut self) {
+        let hidden = self.hidden;
+        // while the dock is slid away nothing of the glass is on screen, so nothing should be captured for it
+        let hot = !hidden && self.hide < 0.6 && self.glass_hot();
+        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) else { return };
+        if hidden {
+            b.hover(false);
+            if !b.is_cleared() {
+                b.clear();
+                self.backdrop_gen += 1;
+            }
+            return;
+        }
+        let was = b.is_cold();
+        b.hover(hot);
+        if b.is_cold() && !b.is_cleared() {
+            b.clear();
+            self.backdrop_gen += 1;
+            self.wake();
+        } else if was && !b.is_cold() {
+            // the sessions are gone: the next frame asks for them again
+            self.backdrop_gen += 1;
+            self.wake();
+        }
+    }
+
     fn recent_item(&mut self, r: &serde_json::Value) -> Item {
         let s = |k: &str| r[k].as_str().map(String::from);
         let key = s("Key").unwrap_or_default();
@@ -1802,6 +1846,7 @@ impl Dock {
         if self.pressed.is_some() {
             self.track_drag();
         }
+        self.glass_tick();
         let t = self.clock.elapsed().as_secs_f64();
         let dt = (t - self.last_t).clamp(0.0, 0.05);
         self.last_t = t;
@@ -2244,7 +2289,7 @@ impl Dock {
                     if self.hidden {
                         b.clear();
                     } else {
-                        if region != b.region() {
+                        if region != b.region() || b.is_cleared() {
                             b.update(region);
                         }
                         b.draw(region, &mut comp);
@@ -2498,6 +2543,7 @@ impl Dock {
             DockEv::Up => return self.on_up(),
             DockEv::RightUp => return self.context_menu(),
             DockEv::Refresh => {
+                self.glass_tick();
                 let dark = crate::sysctl::system_dark();
                 if self.system_dark != dark {
                     self.system_dark = dark;

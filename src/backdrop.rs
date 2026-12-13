@@ -8,11 +8,14 @@
 //! and takes finished strips, it never waits on it. Twice the capture API blocked for good (3 and 4 Dec 2026:
 //! Close(), then a capture start waiting on the device lock a stuck Close() held), and each time it froze the dock.
 //! A worker stuck that long is logged to hang.log and replaced; the dock shows the plain wallpaper glass meanwhile.
+//! Capturing is the biggest allocation MacDock makes, and a reflection is only seen from up close: the sessions
+//! exist only while the pointer is near the plate, and are handed back a few seconds after it leaves.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use windows::core::{IInspectable, Interface};
@@ -40,6 +43,10 @@ pub const WM_BACKDROP: u32 = WM_APP + 20;
 /// (~25 MB for a 1080p window), so only the two windows nearest the dock are captured: everything
 /// below them is already covered by the first opaque one anyway.
 const MAX_WINDOWS: usize = 2;
+/// The captures are only kept while the pointer is near the dock: they are the largest allocation MacDock makes,
+/// and nobody sees a live reflection from across the screen. The pointer leaving gives this long before the
+/// frame pools are handed back, so moving back and forth over the plate does not tear them down.
+const COLD_AFTER: u64 = 4;
 /// A worker busy this long is stuck in the capture API or the driver, not slow: a job takes a few ms.
 const STUCK_MS: u64 = 3000;
 /// Workers replaced per dock before live glass gives up for the run (a stuck one keeps its thread and device).
@@ -479,6 +486,8 @@ pub struct Backdrop {
     restarts: u32,
     strips: Vec<Strip>,
     region: RECT,
+    cold: Option<Instant>, // when the pointer left; None while it is near
+    cleared: bool,         // no capture is running (the worker was told to stop)
 }
 
 impl Backdrop {
@@ -503,7 +512,9 @@ impl Backdrop {
             for (a, b) in [(0x0003u32, 0x0003u32), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800B)] {
                 SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             }
-            Some(Backdrop { notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), region: RECT::default() })
+            // start cold: no capture session runs until the pointer actually visits the plate
+            let cold = Some(Instant::now().checked_sub(Duration::from_secs(COLD_AFTER)).unwrap_or_else(Instant::now));
+            Some(Backdrop { notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), region: RECT::default(), cold, cleared: true })
         }
     }
 
@@ -520,12 +531,43 @@ impl Backdrop {
     pub fn clear(&mut self) {
         self.strips.clear();
         self.region = RECT::default(); // start again on the next render
+        self.cleared = true;
         self.send(Job::Clear);
+    }
+
+    /// The pointer is near the dock (or far from it): near starts the captures again, far begins the cool-down.
+    pub fn hover(&mut self, hot: bool) {
+        if hot {
+            self.cold = None;
+        } else if self.cold.is_none() {
+            self.cold = Some(Instant::now());
+        }
+    }
+
+    /// The pointer has been away for COLD_AFTER: no capture should be running.
+    pub fn is_cold(&self) -> bool {
+        self.cold.is_some_and(|t| t.elapsed().as_secs() >= COLD_AFTER)
+    }
+
+    /// Nothing is captured and the worker was told to stop.
+    pub fn is_cleared(&self) -> bool {
+        self.cleared
     }
 
     /// Ask the worker to bring the captures in line with the windows behind `region` (screen pixels). True when
     /// what the dock shows changed since the last call: strips arrived, or a stuck worker was dropped.
     pub fn update(&mut self, region: RECT) -> bool {
+        if self.is_cold() {
+            // keep the rect (the render path caches its wall strip on it) but stop paying for the captures
+            self.region = region;
+            if !self.cleared {
+                self.strips.clear();
+                self.cleared = true;
+                self.send(Job::Clear);
+            }
+            return false;
+        }
+        self.cleared = false;
         self.region = region;
         self.send(Job::Update(region));
         self.take()
