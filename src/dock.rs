@@ -43,6 +43,7 @@ const TIMER_WALLPAPER: usize = 7;
 const TIMER_WALLPAPER_SETTLE: usize = 8;
 /// Christmas: a step of the brushed-off snow growing back
 const TIMER_SNOW: usize = 9;
+const TIMER_PREVIEW: usize = 10;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
 const BACKDROP_FPS: f64 = 30.0;
 const ABN_POSCHANGED: usize = 1;
@@ -54,8 +55,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const ATTENTION_HOP: f64 = 0.5;
 const ATTENTION_CYCLE: f64 = 1.1;
 const LAUNCH_PERIOD: f64 = 0.62;
-/// seconds the pointer rests on an app with several windows before they fan out
-const FAN_DWELL: f64 = 0.4;
+/// seconds the pointer rests on an app before its live window preview opens
+const PREVIEW_DWELL: f64 = 0.4;
 
 // ------------------------------------------------------------------ window messages → events
 // The window procedure only queues events; the main loop handles them. That keeps re-entrant calls
@@ -88,6 +89,7 @@ pub enum DockEv {
     DropFiles(Vec<String>, i32, i32),
     /// a card of the window fan was clicked: bring this window up
     FanPick(isize),
+    PreviewCheck,
 }
 
 /// What the dock wants done by the app around it.
@@ -135,6 +137,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_LBUTTONUP => ev(h, DockEv::Up),
         WM_RBUTTONUP => ev(h, DockEv::RightUp),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        crate::preview::WM_PREVIEW_POINTER => ev(h, DockEv::Wake),
+        WM_CLIPBOARDUPDATE => crate::clipboard::on_update(h),
         WM_TIMER => match w.0 {
             TIMER_REFRESH => ev(h, DockEv::Refresh),
             TIMER_DISPLAY => ev(h, DockEv::DisplaySettled),
@@ -143,6 +147,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             TIMER_WALLPAPER => ev(h, DockEv::WallpaperCheck),
             TIMER_WALLPAPER_SETTLE => ev(h, DockEv::WallpaperSettle),
             TIMER_SNOW => ev(h, DockEv::Wake),
+            TIMER_PREVIEW => {
+                let _ = KillTimer(h, TIMER_PREVIEW);
+                ev(h, DockEv::PreviewCheck);
+            }
             TIMER_BACKDROP_RECHECK => {
                 let _ = KillTimer(h, TIMER_BACKDROP_RECHECK);
                 ev(h, DockEv::BackdropRecheck);
@@ -440,8 +448,10 @@ pub struct Dock {
     look_pending: bool,
     toasts: Vec<(String, i64)>,
     toast_job: Option<Arc<Mutex<Option<Vec<(String, i64)>>>>>,
-    /// the item the pointer rests on, since when, and whether its window fan was opened this time
-    fan_hover: Option<(String, Instant, bool)>,
+    /// the item the pointer rests on, since when, and whether its preview was opened this time
+    preview_hover: Option<(String, Instant, bool)>,
+    preview_leave: Option<Instant>,
+    preview_timer: bool,
     /// Christmas: the snow lying on the plate, brushed off by the pointer
     snow: crate::dock_snow::Pile,
     /// the device list generation and icon px the batteries tile was last drawn for
@@ -491,7 +501,7 @@ impl Dock {
             hide: 0.0, peek_until: now, last_near: now,
             pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
             last_app: unsafe { GetForegroundWindow() },
-            seen: None, toasts: Vec::new(), toast_job: None, look_pending: false, fan_hover: None, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0), tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
+            seen: None, toasts: Vec::new(), toast_job: None, look_pending: false, preview_hover: None, preview_leave: None, preview_timer: false, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0), tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
         }
     }
 
@@ -525,6 +535,10 @@ impl Dock {
     }
 
     pub fn shutdown(&mut self) {
+        crate::preview::hide_for(self.hwnd.0 as isize);
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW);
+        }
         self.unreserve();
         unsafe {
             let _ = DeregisterShellHookWindow(self.hwnd);
@@ -812,6 +826,12 @@ impl Dock {
             SetTimer(self.hwnd, TIMER_REFRESH, if on { 3000 } else { 700 }, None);
         }
         if on {
+            crate::preview::hide();
+            self.preview_leave = None;
+            self.preview_timer = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_PREVIEW);
+            }
             self.awake = false;
             self.surface = None; // its pixels are big; it comes back on the next frame
         } else {
@@ -1258,6 +1278,10 @@ impl Dock {
 
     fn on_down(&mut self) {
         crate::fan::hide();
+        crate::preview::hide();
+        self.preview_leave = None;
+        self.preview_timer = false;
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
         let p = self.cursor();
         self.press_pt = p;
         self.pressed = self.item_at(p.0).map(|i| self.items[i].key.clone());
@@ -1411,6 +1435,10 @@ impl Dock {
 
     fn context_menu(&mut self) -> Option<Act> {
         crate::fan::hide();
+        crate::preview::hide();
+        self.preview_leave = None;
+        self.preview_timer = false;
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
         let (mx, my) = self.cursor();
         let on_plate = my >= self.win_h - self.bottom_gap() - self.plate_h() - 4.0;
         let idx = self.item_at(mx).filter(|&i| self.items[i].size > 0.5 && (on_plate || my >= self.win_h - self.bottom_gap() - PAD - self.items[i].size - 4.0));
@@ -1792,7 +1820,7 @@ impl Dock {
 
         let kh = self.cfg.ease(dt, 13.0, self.cfg.hide_speed);
         if self.cfg.auto_hide {
-            if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || crate::fan::is_open() {
+            if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || crate::fan::is_open() || crate::preview::contains_cursor() {
                 self.last_near = now;
             }
             // linger a moment after the pointer leaves, like macOS
@@ -1926,7 +1954,35 @@ impl Dock {
                 }
             }
         }
-        let want = if self.hovered.is_some() && !self.menu_up && !crate::fan::is_open() { 1.0 } else { 0.0 };
+        let preview_over = crate::preview::contains_cursor();
+        if crate::preview::is_open() {
+            if hovering || preview_over {
+                self.preview_leave = None;
+                if self.preview_timer {
+                    unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
+                    self.preview_timer = false;
+                }
+            } else {
+                let left = self.preview_leave.get_or_insert(now);
+                let elapsed = left.elapsed();
+                if elapsed >= Duration::from_millis(180) {
+                    crate::preview::hide();
+                    self.preview_leave = None;
+                    self.preview_timer = false;
+                } else if !self.preview_timer {
+                    let remaining = 180u32.saturating_sub(elapsed.as_millis() as u32).max(1);
+                    unsafe { SetTimer(self.hwnd, TIMER_PREVIEW, remaining, None); }
+                    self.preview_timer = true;
+                }
+            }
+        } else {
+            self.preview_leave = None;
+            if self.preview_timer {
+                unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
+            }
+            self.preview_timer = false;
+        }
+        let want = if self.hovered.is_some() && !self.menu_up && !crate::fan::is_open() && !crate::preview::is_open() { 1.0 } else { 0.0 };
         self.label_alpha = approach(self.label_alpha, want, 1.0 - (-dt * 22.0).exp());
         if self.label_alpha != want {
             settled = false;
@@ -1946,26 +2002,26 @@ impl Dock {
         let cand = self
             .hovered
             .filter(|_| self.cfg.window_fan && !self.menu_up && !self.dragging && self.pressed.is_none() && self.hide < 0.05)
-            .filter(|&i| !self.items[i].leaving && self.items[i].wins.len() >= 2);
+            .filter(|&i| !self.items[i].leaving && !self.items[i].wins.is_empty());
         let Some(i) = cand else {
-            self.fan_hover = None;
+            self.preview_hover = None;
             return;
         };
         let key = self.items[i].key.clone();
-        match &mut self.fan_hover {
+        match &mut self.preview_hover {
             Some((k, since, done)) if *k == key => {
-                if *done || since.elapsed().as_secs_f64() < FAN_DWELL {
+                if *done || since.elapsed().as_secs_f64() < PREVIEW_DWELL {
                     return;
                 }
                 *done = true;
             }
             _ => {
-                self.fan_hover = Some((key, Instant::now(), false));
+                self.preview_hover = Some((key, Instant::now(), false));
                 return;
             }
         }
         let it = &self.items[i];
-        if crate::fan::open_for(&it.key) {
+        if crate::preview::open_for(&it.key) {
             return;
         }
         let (d, wx, wy) = (self.dpi, self.win_x(), self.win_y() + self.slide());
@@ -1976,16 +2032,16 @@ impl Dock {
             right: ((wx + it.x + it.size) * d).round() as i32,
             bottom: ((wy + top + it.size) * d).round() as i32,
         };
-        crate::fan::show(crate::fan::Request {
-            key: it.key.clone(),
-            wins: it.wins.iter().map(|w| (w.hwnd.0 as isize, w.title.clone())).collect(),
-            icon: it.icon.as_deref().cloned(),
+        crate::fan::hide();
+        crate::preview::hide();
+        crate::preview::show(
+            &it.key,
+            &it.wins.iter().map(|w| (w.hwnd.0 as isize, w.title.clone())).collect::<Vec<_>>(),
             anchor,
-            monitor: self.display.rect,
-            scale: d as f32,
-            motion: !self.cfg.reduce_motion,
-            dock: self.hwnd.0 as isize,
-        });
+            self.display.rect,
+            d as f32,
+            self.hwnd.0 as isize,
+        );
     }
 
     fn frame_key(&self, plate_top: f64, plate_bottom: f64, win_x: f64, win_y: f64, slide: f64, px: (u32, u32)) -> Vec<u64> {
@@ -2413,6 +2469,10 @@ impl Dock {
                     return Some(Act::Restore { front: h, minimized: vec![h] });
                 }
                 shell::activate(h);
+            }
+            DockEv::PreviewCheck => {
+                self.preview_timer = false;
+                self.wake();
             }
             DockEv::Edge => {
                 if !self.hidden && ((self.hide > 0.0 && self.at_bottom_edge()) || (self.hide < 1.0 && !self.awake)) {

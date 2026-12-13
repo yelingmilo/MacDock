@@ -8,6 +8,7 @@
 
 mod backdrop;
 mod badges;
+mod clipboard;
 mod config;
 mod display;
 mod dock;
@@ -47,6 +48,8 @@ mod widget_data;
 mod widgets;
 mod fly_widgets;
 mod hang;
+mod everything;
+mod preview;
 mod winkey;
 mod wireless;
 
@@ -836,6 +839,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         taskbar::hide();
     }
     let hwnd = dock::create_window();
+    clipboard::register(hwnd);
     dropfiles::register(hwnd);
     let genie = cfg.genie.then(genie::Genie::new);
     let bar = cfg.menu_bar.then(|| {
@@ -961,6 +965,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             b.shutdown();
         }
         for d in &mut app.secondary { destroy_dock(d); }
+        preview::hide();
+        clipboard::unregister(hwnd);
         app.dock.shutdown();
         dropfiles::unregister(hwnd);
         taskbar::restore(false);

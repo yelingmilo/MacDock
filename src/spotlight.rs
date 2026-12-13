@@ -39,6 +39,8 @@ enum Hit {
     App(usize),
     Setting(usize),
     File(usize),
+    Everything(usize),
+    Clip(usize),
     Web,
 }
 
@@ -305,6 +307,68 @@ pub(crate) fn format_number(v: f64) -> String {
     if s == "-0" { "0".into() } else { s.to_string() }
 }
 
+fn local_conversion(q: &str) -> Option<String> {
+    let lower = q.trim().to_ascii_lowercase();
+    if let Some(value) = lower.strip_prefix("0x") {
+        return u128::from_str_radix(value, 16).ok().map(|n| n.to_string());
+    }
+    if let Some(value) = lower.strip_prefix("0b") {
+        return u128::from_str_radix(value, 2).ok().map(|n| n.to_string());
+    }
+    let (number, target) = lower.split_once(" to ")?;
+    let target = target.trim();
+    if matches!(target, "hex" | "hexadecimal" | "base16" | "bin" | "binary" | "base2" | "dec" | "decimal") {
+        let value = parse_integer(number.trim())?;
+        return Some(match target {
+            "hex" | "hexadecimal" | "base16" => format!("0x{value:x}"),
+            "bin" | "binary" | "base2" => format!("0b{value:b}"),
+            _ => value.to_string(),
+        });
+    }
+    convert_unit(number.trim(), target)
+}
+
+fn parse_integer(value: &str) -> Option<u128> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix("0x") {
+        u128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = value.strip_prefix("0b") {
+        u128::from_str_radix(bin, 2).ok()
+    } else {
+        value.parse().ok()
+    }
+}
+
+fn convert_unit(value: &str, target: &str) -> Option<String> {
+    let split = value.find(|c: char| c.is_ascii_alphabetic() || c == '°')?;
+    let number = value[..split].trim().parse::<f64>().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    let unit = value[split..].trim().trim_start_matches('°');
+    let target = target.trim().trim_start_matches('°');
+    let storage_scale = |u: &str| match u {
+        "b" | "byte" | "bytes" => Some((1.0, "B")),
+        "kb" => Some((1024.0, "KB")),
+        "mb" => Some((1024.0f64.powi(2), "MB")),
+        "gb" => Some((1024.0f64.powi(3), "GB")),
+        "tb" => Some((1024.0f64.powi(4), "TB")),
+        _ => None,
+    };
+    if let (Some((from, _)), Some((to, label))) = (storage_scale(unit), storage_scale(target)) {
+        let result = number * from / to;
+        return result.is_finite().then(|| format!("{} {label}", format_number(result)));
+    }
+    let (result, label) = match (unit, target) {
+        ("px", "rem") => (number / 16.0, "rem"),
+        ("rem", "px") => (number * 16.0, "px"),
+        ("c" | "celsius", "f" | "fahrenheit") => (number * 9.0 / 5.0 + 32.0, "°F"),
+        ("f" | "fahrenheit", "c" | "celsius") => ((number - 32.0) * 5.0 / 9.0, "°C"),
+        _ => return None,
+    };
+    result.is_finite().then(|| format!("{} {label}", format_number(result)))
+}
+
 // ------------------------------------------------------------------ the panel
 
 pub struct Spotlight {
@@ -381,6 +445,7 @@ impl Spotlight {
     }
 
     fn filter(&mut self) {
+        let raw = self.query.to_lowercase();
         let q = self.query.trim().to_lowercase();
         let keep = self.hits.get(self.sel).copied();
         self.hits.clear();
@@ -389,7 +454,19 @@ impl Spotlight {
             self.sel = 0;
             return;
         }
-        self.sum = calc(&q).map(format_number);
+        if let Some(filter) = raw.strip_prefix("cb ").or_else(|| raw.strip_prefix("v ")) {
+            let filter = filter.trim();
+            self.hits = crate::clipboard::snapshot()
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| filter.is_empty() || entry.full.to_lowercase().contains(filter))
+                .take(MAX_ROWS)
+                .map(|(i, _)| Hit::Clip(i))
+                .collect();
+            self.sel = keep.and_then(|k| self.hits.iter().position(|&h| h == k)).unwrap_or(0).min(self.rows().saturating_sub(1));
+            return;
+        }
+        self.sum = local_conversion(&q).or_else(|| calc(&q).map(format_number));
         let used = |spec: &str| self.used.iter().position(|u| u == spec).unwrap_or(usize::MAX);
         let mut apps: Vec<(u8, usize, usize, usize)> = self
             .apps
@@ -405,6 +482,12 @@ impl Spotlight {
         let mut files: Vec<(u8, usize)> =
             self.recent.iter().enumerate().filter_map(|(i, f)| rank(&f.name, &q).filter(|&r| r <= 3).map(|r| (r, i))).collect();
         files.sort();
+        let everything: Vec<(u8, usize)> = crate::everything::results_for(&q)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| rank(&item.name, &q).or_else(|| rank(&item.full_path, &q)).filter(|&r| r <= 3).map(|r| (r, i)))
+            .collect();
+        let everything_count = everything.len().min(3);
 
         // groups in the order of their best match (apps first on a tie), each sure of a few rows, the rest
         // shared out in that order
@@ -414,7 +497,7 @@ impl Spotlight {
             (files.first().map_or(u8::MAX, |f| f.0), 2, files.iter().map(|f| Hit::File(f.1)).collect()),
         ];
         groups.sort_by_key(|g| g.0);
-        let mut left = MAX_ROWS - usize::from(self.sum.is_some());
+        let mut left = MAX_ROWS - usize::from(self.sum.is_some()) - everything_count;
         let mut take = [0usize; 3];
         for (gi, g) in groups.iter().enumerate() {
             take[gi] = g.2.len().min(g.1).min(left);
@@ -431,6 +514,7 @@ impl Spotlight {
         for (gi, g) in groups.iter().enumerate() {
             self.hits.extend(g.2.iter().take(take[gi]));
         }
+        self.hits.extend(everything.iter().take(3).map(|e| Hit::Everything(e.1)));
         self.hits.push(Hit::Web);
         let links: Vec<String> = self.hits.iter().filter_map(|h| if let Hit::File(i) = h { Some(self.recent[*i].link.clone()) } else { None }).collect();
         if !links.is_empty() {
@@ -457,6 +541,12 @@ impl Spotlight {
         self.hits.clear();
         self.sel = 0;
         self.blink = Instant::now();
+        let query = self.query.trim();
+        if self.query.to_ascii_lowercase().starts_with("cb ") || self.query.to_ascii_lowercase().starts_with("v ") {
+            crate::everything::query_async("");
+        } else {
+            crate::everything::query_async(query);
+        }
         self.filter();
         if self.motion {
             self.changed = Some(Instant::now());
@@ -478,6 +568,8 @@ impl Spotlight {
             }
             Some(&Hit::Setting(pi)) => Cmd::Launch(PAGES[pi].uri.to_string()),
             Some(&Hit::File(fi)) => Cmd::Launch(self.recent[fi].link.clone()),
+            Some(&Hit::Everything(i)) => crate::everything::results_for(&self.query).get(i).map_or(Cmd::None, |r| Cmd::Launch(r.full_path.clone())),
+            Some(&Hit::Clip(i)) => crate::clipboard::get(i).map_or(Cmd::None, |entry| Cmd::Copy(entry.full.to_string())),
             Some(Hit::Web) => Cmd::Launch(format!("https://www.google.com/search?q={}", encode(self.query.trim()))),
             None => Cmd::None,
         }
@@ -519,6 +611,8 @@ impl Spotlight {
         let view = self.h - BAR;
         let (hits, sel, q) = (self.hits.clone(), self.sel, self.query.trim().to_string());
         let (apps, recent, sum) = (&self.apps, &self.recent, self.sum.as_deref().unwrap_or(""));
+        let everything = crate::everything::results_for(&q);
+        let clips = crate::clipboard::snapshot();
         ui.layer(-PAD.0, BAR, cw + 2.0 * PAD.0, view, 1.0, 1.0, [0.0, 0.0, 0.0, 0.0], |ui| {
             ui.line(0.0, BAR + 0.5, cw, BAR + 0.5, 1.0, white(0x1F));
             let rise = (1.0 - a) * 6.0;
@@ -563,6 +657,14 @@ impl Spotlight {
                             None => ui.glyph(14.0, ty, if f.folder { '\u{E8B7}' } else { '\u{E8A5}' }, 18.0, white(fade(0xE0))),
                         }
                         (f.name.clone(), if f.folder { t("Folder") } else { t("Document") })
+                    }
+                    Hit::Everything(i) => {
+                        ui.glyph(14.0, ty, '\u{E8B7}', 18.0, white(fade(0xE0)));
+                        (everything.get(i).map_or_else(String::new, |item| item.name.clone()), t("File"))
+                    }
+                    Hit::Clip(i) => {
+                        ui.glyph(14.0, ty, '\u{E8C8}', 18.0, white(fade(0xE0)));
+                        (clips.get(i).map_or_else(String::new, |entry| entry.preview.to_string()), t("Clipboard"))
                     }
                     Hit::Web => {
                         ui.glyph(14.0, ty, '\u{E774}', 17.0, white(fade(0xE0)));
@@ -782,6 +884,17 @@ mod tests {
             Cmd::Copy(v) => assert_eq!(v, "144"),
             _ => panic!("enter on the sum should copy it"),
         }
+    }
+
+    #[test]
+    fn local_conversions_are_calculated_without_network_access() {
+        assert_eq!(local_conversion("0xff").as_deref(), Some("255"));
+        assert_eq!(local_conversion("0b11111111").as_deref(), Some("255"));
+        assert_eq!(local_conversion("255 to hex").as_deref(), Some("0xff"));
+        assert_eq!(local_conversion("10 MB to KB").as_deref(), Some("10240 KB"));
+        assert_eq!(local_conversion("32px to rem").as_deref(), Some("2 rem"));
+        assert_eq!(local_conversion("0 C to F").as_deref(), Some("32 °F"));
+        assert_eq!(local_conversion("32 F to C").as_deref(), Some("0 °C"));
     }
 
     #[test]
