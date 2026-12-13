@@ -10,14 +10,15 @@ use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DrawTextW, EndPaint, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+    BeginPaint, DrawTextW, EndPaint, InvalidateRect, SetBkMode, SetTextColor, DT_END_ELLIPSIS,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_PREVIEW_POINTER: u32 = WM_APP + 55;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const MAX_CARDS: usize = 5;
 const HEADER: i32 = 44;
 const CARD_W: i32 = 224;
