@@ -1,7 +1,8 @@
 //! GPU path for the genie: the snapshot is uploaded once as a texture and every frame only the 48-row strip
 //! mesh (98 vertices) is drawn with D3D11 into a composition swap chain shown by DirectComposition. Nothing
 //! is copied through the CPU per frame, so a full-screen window costs the same as a small one. Edges are
-//! anti-aliased by 4x MSAA, whose resolve gives premultiplied coverage directly (the mesh is opaque).
+//! anti-aliased in the pixel shader (`fwidth` coverage), drawn straight into the back buffer: a 4x MSAA
+//! target cost ~75 MB for a maximized window on an iGPU, for edges one pixel wide.
 //! The window has no redirection bitmap: DWM composes our swap chain straight from the GPU.
 
 use std::sync::Arc;
@@ -19,7 +20,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-const SAMPLES: u32 = 4;
 
 // Each mesh is the window plus a margin around it (uv runs past 0..1 there). In window pixels the pixel
 // shader cuts the rounded corners (antialiased) and draws a soft drop shadow in the margin, so the genie
@@ -100,7 +100,6 @@ pub struct Gpu {
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
     size: (u32, u32),
-    msaa: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     tex: Vec<(usize, ID3D11ShaderResourceView)>, // keyed by the snapshot's address, newest last
 }
 
@@ -211,7 +210,7 @@ impl Gpu {
             hwnd, dev, ctx, swap, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(),
             layout: layout.unwrap(), vbuf: vbuf.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(), raster: raster.unwrap(),
             blend: blend.unwrap(),
-            size: (8, 8), msaa: None, tex: Vec::new(),
+            size: (8, 8), tex: Vec::new(),
         })
     }
 
@@ -219,23 +218,9 @@ impl Gpu {
     pub fn set_area(&mut self, x: i32, y: i32, w: u32, h: u32) -> windows::core::Result<()> {
         unsafe {
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE)?;
-            if self.size != (w, h) || self.msaa.is_none() {
+            if self.size != (w, h) {
                 self.ctx.OMSetRenderTargets(None, None);
-                self.msaa = None;
                 self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-                let mut t = None;
-                self.dev.CreateTexture2D(
-                    &D3D11_TEXTURE2D_DESC {
-                        Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: FMT,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: SAMPLES, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default()
-                    },
-                    None, Some(&mut t),
-                )?;
-                let t = t.unwrap();
-                let mut rtv = None;
-                self.dev.CreateRenderTargetView(&t, None, Some(&mut rtv))?;
-                self.msaa = Some((t, rtv.unwrap()));
                 self.size = (w, h);
             }
         }
@@ -268,7 +253,7 @@ impl Gpu {
             let srv = srv.unwrap();
             self.ctx.GenerateMips(&srv);
             self.tex.push((key, srv.clone()));
-            if self.tex.len() > 8 {
+            if self.tex.len() > 2 {
                 self.tex.remove(0);
             }
             Ok(srv)
@@ -286,11 +271,19 @@ impl Gpu {
     /// (left, right, y) in screen pixels around the window grown by `look.margin`; `origin` is the overlay's
     /// top-left. `alpha` fades them all.
     pub fn draw_many(&mut self, meshes: &[(&Arc<Pixmap>, &[(f64, f64, f64)], Look)], origin: (f64, f64), alpha: f32) -> windows::core::Result<()> {
-        let Some((msaa, rtv)) = self.msaa.clone() else { return Ok(()) };
+        if self.size.0 <= 1 || self.size.1 <= 1 {
+            return Ok(());
+        }
         // upload first: a new snapshot's mip generation runs on the same context
         let srvs = meshes.iter().map(|(img, _, _)| self.texture(img)).collect::<windows::core::Result<Vec<_>>>()?;
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            // draw straight into the swap chain's back buffer: no multisampled or offscreen target is
+            // allocated, which was most of the animation-time peak (~100 MB for a maximized window)
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let mut rtv = None;
+            self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+            let rtv = rtv.unwrap();
             self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
             self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
             self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
@@ -328,8 +321,7 @@ impl Gpu {
                 self.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
                 self.ctx.Draw((rows.len() * 2) as u32, 0);
             }
-            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            self.ctx.ResolveSubresource(&back, 0, &msaa, 0, FMT);
+            self.ctx.OMSetRenderTargets(None, None);
             self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
         }
         Ok(())
@@ -340,13 +332,12 @@ impl Gpu {
         self.tex.clear();
     }
 
-    /// Shrink the swap chain and drop the MSAA target once an animation is over. Both are sized to the
-    /// animated window (a maximized one costs ~100 MB on an iGPU, where video memory is system RAM), and
-    /// rebuilding them on the next animation takes a few milliseconds.
+    /// Shrink the swap chain once an animation is over. It is sized to the animated window (a maximized
+    /// one costs ~15 MB of video memory on an iGPU, where that is system RAM), and growing it again on
+    /// the next animation takes a few milliseconds.
     pub fn release_buffers(&mut self) {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
-            self.msaa = None;
             self.ctx.ClearState();
             self.ctx.Flush();
             if self.swap.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {

@@ -36,7 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// 2 = the capture worker finished new strips (Backdrop::take).
 pub const WM_BACKDROP: u32 = WM_APP + 20;
 
-const MAX_WINDOWS: usize = 8;
+/// Captures kept alive at once. Each one holds a frame pool and a full-window copy of the last frame
+/// (~25 MB for a 1080p window), so only the two windows nearest the dock are captured: everything
+/// below them is already covered by the first opaque one anyway.
+const MAX_WINDOWS: usize = 2;
 /// A worker busy this long is stuck in the capture API or the driver, not slow: a job takes a few ms.
 const STUCK_MS: u64 = 3000;
 /// Workers replaced per dock before live glass gives up for the run (a stuck one keeps its thread and device).
@@ -299,7 +302,8 @@ impl Captures {
             let item: GraphicsCaptureItem = interop.CreateForWindow(HWND(h as *mut _)).ok()?;
             let size = item.Size().ok()?;
             let fmt = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.rt, fmt, 2, size).ok()?;
+            // one buffer: the handler only ever keeps the newest frame, so a second one is pure memory
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.rt, fmt, 1, size).ok()?;
             let latest = Arc::new(Sendable(Mutex::new(Latest::default())));
             let (l2, dev, ctx, rt) = (latest.clone(), Sendable(self.dev.clone()), Sendable(self.ctx.clone()), Sendable(self.rt.clone()));
             let (pending, notify) = (self.pending.clone(), self.notify);
@@ -330,7 +334,7 @@ impl Captures {
                 }
                 drop(frame);
                 if size.Width as u32 != desc.Width || size.Height as u32 != desc.Height {
-                    pool.Recreate(rt.get(), DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+                    pool.Recreate(rt.get(), DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)?;
                 }
                 if !pending.swap(true, Ordering::AcqRel) {
                     let _ = PostMessageW(HWND(notify as *mut _), WM_BACKDROP, WPARAM(0), LPARAM(0));
@@ -405,6 +409,15 @@ impl Captures {
         let before = self.caps.len();
         self.caps.retain(|h, _| list.iter().any(|(w, _)| w == h));
         let mut changed = self.caps.len() != before;
+        if changed {
+            // a window closed or left the dock's region: give its video memory back right away. The
+            // driver keeps freed capture frames pooled until it is asked, so trim on every removal.
+            unsafe {
+                self.ctx.ClearState();
+                self.ctx.Flush();
+            }
+            crate::gfx::trim_d3d(&self.dev);
+        }
         for (h, _) in &list {
             if !self.caps.contains_key(h) {
                 if let Some(c) = self.start(*h) {
@@ -470,6 +483,12 @@ pub struct Backdrop {
 
 impl Backdrop {
     pub fn new(notify: HWND, primary: bool) -> Option<Backdrop> {
+        // Only the primary dock gets live capture: a secondary display's dock sits on the far monitor,
+        // where nobody notices real windows behind the glass, and the frame pools are the largest
+        // allocation MacDock makes. Secondary docks fall back to their wallpaper/acrylic glass.
+        if !primary {
+            return None;
+        }
         unsafe {
             if !GraphicsCaptureSession::IsSupported().ok()? {
                 return None;
@@ -478,13 +497,11 @@ impl Backdrop {
             let pending = Arc::new(AtomicBool::new(false));
             let shared = Arc::new(Shared::default());
             let jobs = Some(spawn_worker(notify, pending.clone(), shared.clone())?);
-            // The primary window broadcasts layout changes; capture frame notifications stay per dock.
-            if primary {
-                NOTIFY.set(notify);
-                // window opened, closed, moved, raised, minimized or restored
-                for (a, b) in [(0x0003u32, 0x0003u32), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800B)] {
-                    SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-                }
+            // only the primary dock gets here, so it is the one that broadcasts layout changes
+            NOTIFY.set(notify);
+            // window opened, closed, moved, raised, minimized or restored
+            for (a, b) in [(0x0003u32, 0x0003u32), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800B)] {
+                SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             }
             Some(Backdrop { notify, pending, shared, jobs, restarts: 0, strips: Vec::new(), region: RECT::default() })
         }

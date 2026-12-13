@@ -854,14 +854,16 @@ impl Genie {
         self.anim.is_some() || self.armed.is_some()
     }
 
-    /// Drop the GPU device after the genie has been idle for 30 s (`force`: drop it now, e.g. a game
-    /// just went fullscreen). The D3D11 device is rebuilt on demand by the next animation.
+    /// Drop the GPU device after the genie has been idle for 3 min (`force`: drop it now, e.g. a game
+    /// just went fullscreen). The D3D11 device is rebuilt on demand by the next animation. The window
+    /// is long on purpose: switching apps all day rebuilt the device over and over, and every rebuild
+    /// left driver-side allocations behind for a while (the iGPU memory pool fragmented upward).
     pub fn maybe_drop_idle_gpu(&mut self, force: bool) {
         if self.is_active() {
             self.gpu_idle_since = None;
             return;
         }
-        let expired = self.gpu_idle_since.is_some_and(|t| t.elapsed().as_secs() >= 30);
+        let expired = self.gpu_idle_since.is_some_and(|t| t.elapsed().as_secs() >= 180);
         if force || expired {
             if let Some(mut g) = self.gpu.take() {
                 g.release_texture();
