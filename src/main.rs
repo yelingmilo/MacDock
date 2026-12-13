@@ -70,7 +70,8 @@ use dock::{Act, Dock, DockEv};
 pub enum Ev {
     Dock(HWND, DockEv),
     Genie(genie::GenieEv),
-    Bar(menubar::BarEv),
+    /// the menu bar window it came from (the primary bar or one on another screen)
+    Bar(isize, menubar::BarEv),
     /// the flyout window it came from (a closing one still sends a deactivate)
     Fly(isize, flyout::FlyEv),
     Foreground(isize),
@@ -90,7 +91,7 @@ fn ev_kind(e: &Ev) -> u32 {
     match e {
         Ev::Dock(..) => 1,
         Ev::Genie(_) => 2,
-        Ev::Bar(_) => 3,
+        Ev::Bar(..) => 3,
         Ev::Fly(..) => 4,
         Ev::Foreground(_) => 5,
         Ev::MinimizeStart(_) => 6,
@@ -137,7 +138,11 @@ struct App {
     wallpaper: wallpaper::Slideshow,
     genie: Option<genie::Genie>,
     bar: Option<menubar::MenuBar>,
+    /// the menu bar on every other screen; they draw the state the main bar sampled
+    secondary_bars: Vec<menubar::MenuBar>,
     fly: Option<flyout::Flyout>,
+    /// which bar a flyout is open under (dropped under the main bar when nothing says otherwise)
+    fly_bar: Option<isize>,
     /// the Settings window, which lives beside the drop-down flyouts
     win: Option<flyout::Flyout>,
     /// the window in win is Edit Widgets, not Settings
@@ -181,6 +186,9 @@ impl App {
                 if let Some(b) = self.bar.as_ref() {
                     let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, 0, 0, 0, 0, f);
                 }
+                for b in &self.secondary_bars {
+                    let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, 0, 0, 0, 0, f);
+                }
             }
         }
         widgets::set_raised(up);
@@ -213,8 +221,13 @@ impl App {
 
     fn update_fullscreen(&mut self) {
         let full_rect = foreground_fullscreen_rect();
+        let full = full_rect.is_some();
         for d in &mut self.secondary {
-            d.set_fullscreen_hidden(full_rect == Some(d.display.rect));
+            d.set_fullscreen_hidden(full);
+        }
+        // the menu bars, screen by screen: one game leaves the other screens' bars in place
+        for b in &mut self.secondary_bars {
+            b.set_hidden(full_rect == Some(b.monitor_rect()));
         }
         let on = full_rect == Some(self.dock.display.rect);
         if on != self.fullscreen {
@@ -240,20 +253,24 @@ impl App {
         if let Some(b) = self.bar.as_mut() {
             b.poll_covered();
         }
+        for b in &mut self.secondary_bars {
+            b.poll_covered();
+        }
+        self.mirror_bars();
     }
 
     fn close_flyout(&mut self) {
         if let Some(mut f) = self.fly.take() {
             f.close();
         }
-        if let Some(b) = self.bar.as_mut() {
-            b.set_open_extra(None);
-        }
+        self.for_each_bar(|b| b.set_open_extra(None));
+        self.fly_bar = None;
     }
 
-    /// Open a menu bar extra under the item ending at `right_px`, or close it if it is the one open.
-    fn toggle_flyout(&mut self, kind: menubar::Extra, right_px: i32) {
-        let same = self.fly.as_ref().is_some_and(|f| f.kind == kind);
+    /// Open a menu bar extra under the button ending at `right_px` of the bar window `owner`, or close it if it is
+    /// the one open. All in screen px: a bar on another monitor sits at that screen's origin.
+    fn toggle_flyout(&mut self, kind: menubar::Extra, right_px: i32, top_px: i32, dpi: f64, owner: isize) {
+        let same = self.fly.as_ref().is_some_and(|f| f.kind == kind) && self.fly_bar == Some(owner);
         self.close_flyout();
         if same {
             return;
@@ -269,10 +286,86 @@ impl App {
             menubar::Extra::Launchpad => self.all_apps(),
             menubar::Extra::Spotlight => Box::new(spotlight::Spotlight::new(!self.dock.config().reduce_motion)),
         };
-        let Some(b) = self.bar.as_mut() else { return };
+        let h = HWND(owner as *mut _);
+        let Some(b) = self.bar_mut(h) else { return };
         b.set_open_extra(Some(kind));
-        let top = b.bottom_px() + if kind.centred() { (40.0 * b.dpi()) as i32 } else { 0 };
-        self.fly = Some(flyout::Flyout::open(kind, content, right_px, top, b.dpi()));
+        let top = top_px + if kind.centred() { (40.0 * dpi) as i32 } else { 0 };
+        self.fly_bar = Some(owner);
+        self.fly = Some(flyout::Flyout::open(kind, content, right_px, top, dpi));
+    }
+
+    /// Where the main bar's button for `e` sits in screen px: (window, right edge, the bar's bottom, dpi).
+    fn extra_anchor(&self, e: menubar::Extra) -> Option<(isize, i32, i32, f64)> {
+        let b = self.bar.as_ref()?;
+        let (_, r) = b.extra_span(e)?;
+        let (ox, oy) = b.origin();
+        Some((b.hwnd.0 as isize, ox + r, oy + b.bottom_px(), b.dpi()))
+    }
+
+    fn bar_mut(&mut self, h: HWND) -> Option<&mut menubar::MenuBar> {
+        if self.bar.as_ref().is_some_and(|b| b.hwnd == h) {
+            return self.bar.as_mut();
+        }
+        self.secondary_bars.iter_mut().find(|b| b.hwnd == h)
+    }
+
+    /// Every menu bar, the main one first.
+    fn for_each_bar(&mut self, mut f: impl FnMut(&mut menubar::MenuBar)) {
+        if let Some(b) = self.bar.as_mut() {
+            f(b);
+        }
+        for b in &mut self.secondary_bars {
+            f(b);
+        }
+    }
+
+    /// Hand the state the main bar sampled to the other screens' bars (no polling of their own).
+    fn mirror_bars(&mut self) {
+        if self.secondary_bars.is_empty() {
+            return;
+        }
+        let Some(src) = self.bar.as_ref() else { return };
+        let st = src.state();
+        for b in &mut self.secondary_bars {
+            b.apply_state(&st);
+        }
+    }
+
+    /// Give every other screen its own menu bar (or take it away), following the display list.
+    fn reconcile_bars(&mut self) {
+        if self.bar.is_none() {
+            for mut b in self.secondary_bars.drain(..) {
+                b.shutdown();
+            }
+            return;
+        }
+        let want = display::secondary();
+        self.secondary_bars.retain_mut(|b| {
+            if let Some(d) = want.iter().find(|d| d.id == b.display().id) {
+                if b.display() != *d {
+                    b.apply_display(*d);
+                }
+                true
+            } else {
+                b.shutdown();
+                false
+            }
+        });
+        let (solid, reduce) = {
+            let c = self.dock.config();
+            (c.menu_bar_solid, c.reduce_motion)
+        };
+        for d in want {
+            if self.secondary_bars.iter().any(|b| b.display().id == d.id) {
+                continue;
+            }
+            let mut b = menubar::MenuBar::new_secondary(menubar::create_window(), d);
+            b.set_solid_option(solid);
+            b.set_reduce_motion(reduce);
+            b.start_secondary();
+            self.secondary_bars.push(b);
+        }
+        self.mirror_bars();
     }
 
     /// The Settings panel, centred near the top of the screen. It stays up until closed with Esc or a click
@@ -315,8 +408,9 @@ impl App {
 
     /// Spotlight from Alt+Space or the menu bar's magnifier (works without the menu bar too).
     fn open_spotlight(&mut self) {
-        if self.bar.is_some() {
-            return self.toggle_flyout(menubar::Extra::Spotlight, 0);
+        let anchor = self.extra_anchor(menubar::Extra::Spotlight);
+        if let Some((h, right, top, dpi)) = anchor {
+            return self.toggle_flyout(menubar::Extra::Spotlight, right, top, dpi, h);
         }
         // the same key again closes it, as with the menu bar (a Windows key pressed by mistake is one more tap)
         let open = self.fly.as_ref().is_some_and(|f| f.kind == menubar::Extra::Spotlight);
@@ -330,8 +424,9 @@ impl App {
 
     /// Launchpad from the dock's menu (works without the menu bar too).
     fn open_launchpad(&mut self) {
-        if self.bar.is_some() {
-            return self.toggle_flyout(menubar::Extra::Launchpad, 0);
+        let anchor = self.extra_anchor(menubar::Extra::Launchpad);
+        if let Some((h, right, top, dpi)) = anchor {
+            return self.toggle_flyout(menubar::Extra::Launchpad, right, top, dpi, h);
         }
         self.close_flyout();
         let dpi = self.dock.dpi;
@@ -429,7 +524,7 @@ impl App {
                     }
                     Key::InterfaceFont => {
                         gfx::set_interface_font(&c.interface_font);
-                        if let Some(b) = self.bar.as_mut() { b.redraw(); }
+                        self.for_each_bar(|b| b.redraw());
                     }
                     Key::Language => {
                         i18n::set(&c.language);
@@ -437,9 +532,7 @@ impl App {
                             let title = shell::wide(i18n::t("MacDock Settings"));
                             unsafe { let _ = SetWindowTextW(w.hwnd, windows::core::PCWSTR(title.as_ptr())); }
                         }
-                        if let Some(b) = self.bar.as_mut() {
-                            b.redraw();
-                        }
+                        self.for_each_bar(|b| b.redraw());
                     }
                     Key::HideTaskbar => {
                         if c.hide_taskbar {
@@ -449,10 +542,12 @@ impl App {
                         }
                     }
                     Key::MenuBarSolid => {
-                        if let Some(b) = self.bar.as_mut() { b.set_solid_option(c.menu_bar_solid); }
+                        let v = c.menu_bar_solid;
+                        self.for_each_bar(|b| b.set_solid_option(v));
                     }
                     Key::ReduceMotion => {
-                        if let Some(b) = self.bar.as_mut() { b.set_reduce_motion(c.reduce_motion); }
+                        let v = c.reduce_motion;
+                        self.for_each_bar(|b| b.set_reduce_motion(v));
                     }
                     Key::BatteryPct | Key::AiUsage | Key::TrayIcons => {
                         let (o, on) = match k {
@@ -460,9 +555,7 @@ impl App {
                             Key::AiUsage => (menubar::BarOpt::AiUsage, c.ai_usage),
                             _ => (menubar::BarOpt::TrayIcons, c.tray_icons),
                         };
-                        if let Some(b) = self.bar.as_mut() {
-                            b.set_option(o, on);
-                        }
+                        self.for_each_bar(|b| b.set_option(o, on));
                         if k == Key::AiUsage && on && c.menu_bar {
                             ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
                         }
@@ -472,7 +565,9 @@ impl App {
             }
         }
         self.dock.settings_changed(&old, done);
-        if old.secondary_docks != self.dock.cfg.secondary_docks { self.reconcile_displays(); }
+        if old.secondary_docks != self.dock.cfg.secondary_docks {
+            self.reconcile_displays();
+        }
         self.sync_config(self.dock.hwnd, done);
         self.apply_genie_timing();
         snow::set(self.dock.cfg.snowing());
@@ -499,6 +594,7 @@ impl App {
             dock.start();
             self.secondary.push(dock);
         }
+        self.reconcile_bars();
     }
 
     // Propagate a saved change before another screen handles input and saves its copy.
@@ -548,10 +644,16 @@ impl App {
                             if let Some(b) = self.bar.as_mut() {
                                 b.shell_restarted();
                             }
+                            for b in &mut self.secondary_bars {
+                                b.shell_restarted();
+                            }
                             self.dock.shell_restarted();
                             for d in &mut self.secondary { d.shell_restarted(); }
                         }
                         if let Some(b) = self.bar.as_mut() {
+                            b.ensure_reservation();
+                        }
+                        for b in &mut self.secondary_bars {
                             b.ensure_reservation();
                         }
                         self.dock.ensure_reservation();
@@ -576,6 +678,7 @@ impl App {
                 if let Some(b) = self.bar.as_mut() {
                     b.on_foreground(HWND(h as *mut _));
                 }
+                self.mirror_bars();
                 if let Some(g) = self.genie.as_mut() {
                     g.on_foreground_or_moved(HWND(h as *mut _));
                 }
@@ -591,10 +694,14 @@ impl App {
                     self.genie.as_mut().unwrap().on_minimize_start(HWND(h as *mut _), icon);
                 }
             }
-            Ev::Bar(be) => {
-                let Some(b) = self.bar.as_mut() else { return true };
-                b.auto_hide_dock = self.dock.auto_hide();
-                match b.handle(be) {
+            Ev::Bar(h, be) => {
+                let auto = self.dock.auto_hide();
+                let Some(b) = self.bar_mut(HWND(h as *mut _)) else { return true };
+                b.auto_hide_dock = auto;
+                let act = b.handle(be);
+                let (ox, oy) = b.origin();
+                let (dpi, bottom) = (b.dpi(), b.bottom_px());
+                match act {
                     Some(menubar::BarAct::Quit) => return false,
                     Some(menubar::BarAct::Restart) => {
                         restart();
@@ -615,10 +722,11 @@ impl App {
                             ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
                         }
                     }
-                    Some(menubar::BarAct::Flyout(kind, _, r)) => self.toggle_flyout(kind, r),
+                    Some(menubar::BarAct::Flyout(kind, _, r)) => self.toggle_flyout(kind, ox + r, oy + bottom, dpi, h),
                     Some(menubar::BarAct::OpenSettings) => self.open_settings(),
                     None => {}
                 }
+                self.mirror_bars();
             }
             Ev::Fly(h, fe) if self.win.as_ref().is_some_and(|w| w.hwnd.0 as isize == h) => {
                 // the Settings window: only its red light (or Esc) ends it
@@ -641,8 +749,9 @@ impl App {
                         }
                         flyout::Cmd::Settings => self.open_settings(),
                         flyout::Cmd::OpenWifi => {
-                            if let Some((_, r)) = self.bar.as_ref().and_then(|b| b.extra_span(menubar::Extra::Wifi)) {
-                                self.toggle_flyout(menubar::Extra::Wifi, r);
+                            let anchor = self.extra_anchor(menubar::Extra::Wifi);
+                            if let Some((h, right, top, dpi)) = anchor {
+                                self.toggle_flyout(menubar::Extra::Wifi, right, top, dpi, h);
                             }
                         }
                         _ => {}
@@ -684,7 +793,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: None, wallpaper: wallpaper::Slideshow::new(), started: [false; 4] };
+            genie: None, bar: None, secondary_bars: Vec::new(), fly: None, fly_bar: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: None, wallpaper: wallpaper::Slideshow::new(), started: [false; 4] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -907,7 +1016,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
     // read before `cfg` moves into the dock: the TaskbarCreated handler below still needs it
     let hide_taskbar = cfg.hide_taskbar;
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), wallpaper: wallpaper::Slideshow::new(), started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, secondary_bars: Vec::new(), fly: None, fly_bar: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), wallpaper: wallpaper::Slideshow::new(), started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
@@ -916,7 +1025,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         b.start(); // reserve the top strip before the dock measures the work area
     }
     app.dock.start();
-    app.reconcile_displays();
+    app.reconcile_displays(); // the other screens' docks and menu bars, drawn from the main bar's sampling
     if want_widgets {
         widgets::start(); // after the bar and dock reserved their strips, so the work area is final
     }
@@ -1024,6 +1133,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             g.stop();
         }
         if let Some(b) = app.bar.as_mut() {
+            b.shutdown();
+        }
+        for b in &mut app.secondary_bars {
             b.shutdown();
         }
         for d in &mut app.secondary { destroy_dock(d); }

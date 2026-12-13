@@ -30,6 +30,11 @@ impl Display {
         }
     }
 
+    /// The display with this monitor handle, re-read (it may have moved or been rescaled since).
+    pub fn get(id: HMONITOR) -> Option<Self> {
+        Self::read(id)
+    }
+
     pub fn dimensions(self) -> (f64, f64, f64) {
         ((self.rect.right - self.rect.left) as f64 / self.scale, (self.rect.bottom - self.rect.top) as f64 / self.scale, self.scale)
     }

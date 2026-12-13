@@ -4,21 +4,24 @@
 //! behind it, reserved as an AppBar so maximized windows stop under it. Drawn only when something changes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MonitorFromWindow, MONITOR_DEFAULTTONULL};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, TrackMouseEvent, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::Shell::{ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA};
+use windows::Win32::UI::Shell::{IShellDispatch4, Shell as CLSID_Shell, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::display::Display;
 use crate::gfx::{self, Font, Surface};
 use crate::menu::{self, Entry};
 use crate::shell::{self, Shell};
@@ -275,6 +278,19 @@ pub fn key(vks: &[u8]) {
     }
 }
 
+/// Show the desktop (every window out of the way), or put them all back if it already is: the shell's own
+/// toggle, which is what Win+D runs too, so the two stay in step. No state of our own to keep in sync.
+fn toggle_desktop() {
+    unsafe {
+        if let Ok(shell) = CoCreateInstance::<_, IShellDispatch4>(&CLSID_Shell, None, CLSCTX_ALL) {
+            if shell.ToggleDesktop().is_ok() {
+                return;
+            }
+        }
+    }
+    key(&[VK_LWIN, VK_D]);
+}
+
 fn confirm(owner: HWND, q: &str) -> bool {
     let t = shell::wide(q);
     unsafe {
@@ -380,20 +396,20 @@ pub fn heal_login() {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let x = (l.0 & 0xFFFF) as i16 as i32;
     match msg {
-        WM_MOUSEMOVE => push(Ev::Bar(BarEv::Move(x))),
-        WM_MOUSELEAVE => push(Ev::Bar(BarEv::Leave)),
-        WM_LBUTTONUP => push(Ev::Bar(BarEv::Up(x))),
-        WM_RBUTTONUP => push(Ev::Bar(BarEv::RightUp(x))),
-        WM_TIMER => push(Ev::Bar(BarEv::Timer(w.0))),
+        WM_MOUSEMOVE => push(Ev::Bar(h.0 as isize, BarEv::Move(x))),
+        WM_MOUSELEAVE => push(Ev::Bar(h.0 as isize, BarEv::Leave)),
+        WM_LBUTTONUP => push(Ev::Bar(h.0 as isize, BarEv::Up(x))),
+        WM_RBUTTONUP => push(Ev::Bar(h.0 as isize, BarEv::RightUp(x))),
+        WM_TIMER => push(Ev::Bar(h.0 as isize, BarEv::Timer(w.0))),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_DISPLAYCHANGE => push(Ev::Bar(BarEv::Display)),
-        WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => push(Ev::Bar(BarEv::Wallpaper)),
+        WM_DISPLAYCHANGE => push(Ev::Bar(h.0 as isize, BarEv::Display)),
+        WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => push(Ev::Bar(h.0 as isize, BarEv::Wallpaper)),
         WM_DPICHANGED => {
-            push(Ev::Bar(BarEv::Display));
+            push(Ev::Bar(h.0 as isize, BarEv::Display));
             return LRESULT(0); // we place ourselves
         }
-        CB_APPBAR => push(Ev::Bar(BarEv::AppBar(w.0, l.0))),
-        WM_UPDATE_DONE => push(Ev::Bar(BarEv::UpdateDone)),
+        CB_APPBAR => push(Ev::Bar(h.0 as isize, BarEv::AppBar(w.0, l.0))),
+        WM_UPDATE_DONE => push(Ev::Bar(h.0 as isize, BarEv::UpdateDone)),
         _ => {}
     }
     DefWindowProcW(h, msg, w, l)
@@ -418,11 +434,70 @@ pub fn create_window() -> HWND {
     }
 }
 
+/// The hint under the "Show Desktop" button. One window shared by every bar: there is one pointer, so only one
+/// bar can point at its button at a time.
+static TIP: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn tip_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    DefWindowProcW(h, msg, w, l)
+}
+
+fn tip_window() -> HWND {
+    let h = TIP.load(Ordering::Relaxed);
+    if h != 0 {
+        return HWND(h as *mut _);
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tip_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("MacDockMenuBarTip"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            w!("MacDockMenuBarTip"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            HWND::default(),
+            HMENU::default(),
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if !hwnd.0.is_null() {
+            TIP.store(hwnd.0 as isize, Ordering::Relaxed);
+        }
+        hwnd
+    }
+}
+
+fn hide_tip() {
+    let h = TIP.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = ShowWindow(HWND(h as *mut _), SW_HIDE);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ the bar
 
 pub struct MenuBar {
     pub hwnd: HWND,
     shell: Shell,
+    /// the screen this bar belongs to: the primary one for the main bar, its own monitor otherwise
+    display: Display,
+    /// the main bar: it is the one that samples the system (clock, battery, network), the others mirror it
+    primary: bool,
     dpi: f64,
     screen_w: f64,
     screen_h: f64,
@@ -458,17 +533,53 @@ pub struct MenuBar {
     reduce_motion: bool,  // snap instead of crossfading
 }
 
+/// What the main bar has already sampled: the other monitors' bars draw this instead of asking Windows (and the
+/// network stack) again for every screen.
+#[derive(Clone)]
+pub struct BarState {
+    app_name: String,
+    clock: String,
+    battery: Option<(u8, bool, bool)>,
+    net: Net,
+    update: bool,
+    ai_label: String,
+    ai_pct: Option<f64>,
+    ai_available: bool,
+    ai_active: bool,
+    dark_text: bool,
+    tray: bool,
+    ai: bool,
+    battery_pct: bool,
+    target: HWND,
+}
+
 impl MenuBar {
     pub fn new(hwnd: HWND, tray: bool, ai: bool, battery_pct: bool) -> MenuBar {
-        let (sw, sh, dpi) = crate::dock::primary_screen();
         let b = power();
         let n = read_net();
         watch_net();
+        let mut bar = MenuBar::bare(hwnd, Display::primary());
+        bar.tray = tray;
+        bar.ai = ai;
+        bar.battery_pct = battery_pct;
+        bar.battery = b;
+        bar.net = n;
+        bar
+    }
+
+    /// A bar on another monitor: it draws the state the main bar has already sampled (no timer, no polling).
+    pub fn new_secondary(hwnd: HWND, display: Display) -> MenuBar {
+        MenuBar::bare(hwnd, display)
+    }
+
+    fn bare(hwnd: HWND, display: Display) -> MenuBar {
+        let (sw, sh, dpi) = display.dimensions();
         MenuBar {
-            hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, tray, battery_pct,
-            ai, ai_gen: u64::MAX, ai_label: String::new(), ai_pct: None, ai_available: false, ai_active: false,
+            hwnd, shell: Shell::default(), display, primary: display.primary, dpi, screen_w: sw, screen_h: sh,
+            appbar: false, hidden: false, tray: false, battery_pct: false,
+            ai: false, ai_gen: u64::MAX, ai_label: String::new(), ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), hover: None, open: None, target: HWND::default(),
-            app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), update: false, battery: b, net: n,
+            app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), update: false, battery: None, net: Net::Off,
             tracking: false, dirty: true, auto_hide_dock: false,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
         }
@@ -485,6 +596,16 @@ impl MenuBar {
         self.render();
     }
 
+    /// Another monitor's bar: placed on its screen and drawn, but nothing of its own is sampled.
+    pub fn start_secondary(&mut self) {
+        self.place();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.dirty = true;
+        self.render();
+    }
+
     pub fn shutdown(&mut self) {
         self.unreserve();
         unsafe {
@@ -496,18 +617,26 @@ impl MenuBar {
         (v * self.dpi).round() as i32
     }
 
-    /// Stretch across the primary screen and reserve the strip.
+    /// Stretch across this bar's screen and reserve its strip.
     fn place(&mut self) {
-        let (sw, sh, dpi) = crate::dock::primary_screen();
-        (self.screen_w, self.screen_h, self.dpi) = (sw, sh, dpi);
+        let d = if self.primary { Display::primary() } else { Display::get(self.display.id).unwrap_or(self.display) };
+        self.display = d;
+        (self.screen_w, self.screen_h, self.dpi) = d.dimensions();
         unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, self.px(sw), self.px(H), SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, d.rect.left, d.rect.top, self.px(self.screen_w), self.px(H), SWP_NOACTIVATE);
         }
         self.surface = None;
         self.dirty = true;
         if !self.hidden {
             self.reserve();
         }
+    }
+
+    /// A display was added, removed, moved or rescaled: refit this bar to it.
+    pub fn apply_display(&mut self, d: Display) {
+        self.display = d;
+        self.place();
+        self.render();
     }
 
     fn appbar_data(&self) -> APPBARDATA {
@@ -529,7 +658,8 @@ impl MenuBar {
                 }
                 self.appbar = true;
             }
-            d.rc = RECT { left: 0, top: 0, right: self.px(self.screen_w), bottom: self.px(H) };
+            let (l, t) = (self.display.rect.left, self.display.rect.top);
+            d.rc = RECT { left: l, top: t, right: l + self.px(self.screen_w), bottom: t + self.px(H) };
             crate::taskbar::appbar_message(ABM_QUERYPOS, &mut d);
             d.rc.bottom = d.rc.top + self.px(H);
             crate::taskbar::appbar_message(ABM_SETPOS, &mut d);
@@ -567,11 +697,16 @@ impl MenuBar {
         unsafe {
             if on {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
-                let _ = KillTimer(self.hwnd, TIMER_TICK);
+                hide_tip();
+                if self.primary {
+                    let _ = KillTimer(self.hwnd, TIMER_TICK);
+                }
             } else {
-                SetTimer(self.hwnd, TIMER_TICK, 1000, None);
+                if self.primary {
+                    SetTimer(self.hwnd, TIMER_TICK, 1000, None);
+                    self.tick();
+                }
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.tick();
                 self.dirty = true;
                 self.render();
             }
@@ -683,10 +818,12 @@ impl MenuBar {
                 if h != self.hover {
                     self.hover = h;
                     self.dirty = true;
+                    self.hover_tip();
                 }
             }
             BarEv::Leave => {
                 self.tracking = false;
+                hide_tip();
                 if self.hover.is_some() {
                     self.hover = None;
                     self.dirty = true;
@@ -763,7 +900,7 @@ impl MenuBar {
         if !self.solid_opt || self.hidden {
             return;
         }
-        let covered = unsafe { covers_bar(self.px(H)) };
+        let covered = unsafe { covers_bar(self.display.id, self.display.rect, self.px(H)) };
         self.set_covered(covered);
         self.render();
     }
@@ -850,12 +987,147 @@ impl MenuBar {
         self.slots.iter().find(|s| s.item == item).map(|s| (self.px(s.x), self.px(s.x + s.w)))
     }
 
+    /// The hint under the "Show Desktop" button while the pointer is on it.
+    fn hover_tip(&mut self) {
+        let on = self.hover.is_some_and(|i| matches!(self.slots[i].item, Item::Desktop));
+        let Some((sx, sw)) = self.slots.iter().find(|s| s.item == Item::Desktop).map(|s| (s.x, s.w)).filter(|_| on) else {
+            hide_tip();
+            return;
+        };
+        let dpi = self.dpi;
+        let text = crate::i18n::fmt!("Show Desktop", "显示桌面");
+        let f = Font { face: gfx::ui_face(), px: (12.0 * dpi).round() as i32, weight: 400 };
+        let Some(t) = gfx::smooth_text(&text, f) else { return };
+        let (pad_x, pad_y) = ((9.0 * dpi).round() as i32, (4.0 * dpi).round() as i32);
+        let (w, h) = (t.width() as i32 + pad_x * 2, t.height() as i32 + pad_y * 2);
+        let tip = tip_window();
+        if tip.0.is_null() || w < 2 || h < 2 {
+            return;
+        }
+        let Some(mut surf) = Surface::new(w as u32, h as u32) else { return };
+        {
+            let mut pm = surf.pixmap();
+            if let Some(p) = gfx::rrect(0.0, 0.0, w as f32, h as f32, 6.0 * dpi as f32) {
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(28, 28, 30, 240);
+                paint.anti_alias = true;
+                pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            pm.draw_pixmap(pad_x, pad_y, t.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        let (l, t) = (self.display.rect.left, self.display.rect.top);
+        let x = (l + ((sx + sw) * dpi) as i32 - w).max(l);
+        let y = t + self.px(H) + (2.0 * dpi).round() as i32;
+        unsafe {
+            let _ = SetWindowPos(tip, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let _ = ShowWindow(tip, SW_SHOWNOACTIVATE);
+        }
+        surf.present(tip, x, y);
+    }
+
     pub fn dpi(&self) -> f64 {
         self.dpi
     }
 
     pub fn bottom_px(&self) -> i32 {
         self.px(H)
+    }
+
+    /// The bar's left edge in screen px (its monitor's left).
+    pub fn origin(&self) -> (i32, i32) {
+        (self.display.rect.left, self.display.rect.top)
+    }
+
+    /// The whole screen this bar sits on, in screen px.
+    pub fn monitor_rect(&self) -> RECT {
+        self.display.rect
+    }
+
+    /// The display this bar was last fitted to.
+    pub fn display(&self) -> Display {
+        self.display
+    }
+
+    /// The state to hand to the other monitors' bars.
+    pub fn state(&self) -> BarState {
+        BarState {
+            app_name: self.app_name.clone(),
+            clock: self.clock.clone(),
+            battery: self.battery,
+            net: self.net,
+            update: self.update,
+            ai_label: self.ai_label.clone(),
+            ai_pct: self.ai_pct,
+            ai_available: self.ai_available,
+            ai_active: self.ai_active,
+            dark_text: self.dark_text,
+            tray: self.tray,
+            ai: self.ai,
+            battery_pct: self.battery_pct,
+            target: self.target,
+        }
+    }
+
+    /// Draw what the main bar sampled instead of sampling it again.
+    pub fn apply_state(&mut self, s: &BarState) {
+        let mut dirty = false;
+        if self.app_name != s.app_name {
+            self.app_name = s.app_name.clone();
+            dirty = true;
+        }
+        if self.clock != s.clock {
+            self.clock = s.clock.clone();
+            dirty = true;
+        }
+        if self.battery != s.battery {
+            self.battery = s.battery;
+            dirty = true;
+        }
+        if self.net != s.net {
+            self.net = s.net;
+            dirty = true;
+        }
+        if self.update != s.update {
+            self.update = s.update;
+            dirty = true;
+        }
+        if self.ai_label != s.ai_label {
+            self.ai_label = s.ai_label.clone();
+            dirty = true;
+        }
+        if self.ai_pct != s.ai_pct {
+            self.ai_pct = s.ai_pct;
+            dirty = true;
+        }
+        if self.ai_available != s.ai_available {
+            self.ai_available = s.ai_available;
+            dirty = true;
+        }
+        if self.ai_active != s.ai_active {
+            self.ai_active = s.ai_active;
+            dirty = true;
+        }
+        if self.dark_text != s.dark_text {
+            self.dark_text = s.dark_text;
+            dirty = true;
+        }
+        if self.tray != s.tray {
+            self.tray = s.tray;
+            dirty = true;
+        }
+        if self.ai != s.ai {
+            self.ai = s.ai;
+            dirty = true;
+        }
+        if self.battery_pct != s.battery_pct {
+            self.battery_pct = s.battery_pct;
+            dirty = true;
+        }
+        self.target = s.target;
+        if dirty {
+            self.dirty = true;
+            self.render();
+        }
     }
 
     fn slot_at(&self, x_px: i32) -> Option<usize> {
@@ -877,12 +1149,8 @@ impl MenuBar {
             Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, l, r)),
             Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, l, r)),
             Item::Desktop => {
-                unsafe {
-                    keybd_event(VK_LWIN, 0, KEYBD_EVENT_FLAGS(0), 0);
-                    keybd_event(VK_D, 0, KEYBD_EVENT_FLAGS(0), 0);
-                    keybd_event(VK_D, 0, KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
-                }
+                hide_tip();
+                toggle_desktop();
                 return None;
             }
         }
@@ -896,7 +1164,8 @@ impl MenuBar {
             self.open = Some(i);
             self.dirty = true;
             self.render();
-            let result = menu::bar_popup(self.hwnd, &entries, self.px(self.slots[i].x), self.px(H) + 1, self.dpi);
+            let (l, t) = (self.display.rect.left, self.display.rect.top);
+            let result = menu::bar_popup(self.hwnd, &entries, l + self.px(self.slots[i].x), t + self.px(H) + 1, self.dpi);
             self.open = None;
             self.hover = None;
             self.dirty = true;
@@ -1208,7 +1477,7 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
             Item::Apps => self.text_w("\u{F0E2}", self.glyph_font(GLYPH_PX)),
             Item::Cc => 17.0,
             Item::Clock => self.text_w(&self.clock, self.font(400)),
-            Item::Desktop => self.text_w("\u{E71F}", self.glyph_font(GLYPH_PX)),
+            Item::Desktop => 17.0,
         }
     }
 
@@ -1327,7 +1596,7 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                 Item::Apps => self.draw_text(&mut content, "\u{F0E2}", self.glyph_font(GLYPH_PX), cx, mid),
                 Item::Cc => draw_cc(&mut content, cx, mid, dpi),
                 Item::Clock => self.draw_text(&mut content, &self.clock, self.font(400), cx, mid),
-                Item::Desktop => self.draw_text(&mut content, "\u{E71F}", self.glyph_font(GLYPH_PX), cx, mid),
+                Item::Desktop => draw_show_desktop(&mut content, cx, mid, dpi),
             }
         }
         if text_dark {
@@ -1352,12 +1621,15 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
             // replace, not blend: the surface still holds the last frame
             let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
             sf.pixmap().draw_pixmap(0, 0, pm.as_ref(), &copy, Transform::identity(), None);
-            sf.present(self.hwnd, 0, 0);
+            sf.present(self.hwnd, self.display.rect.left, self.display.rect.top);
         }
     }
 
     /// Look at the wallpaper's top strip: bright means black content, as macOS does.
     fn load_frost(&mut self) {
+        if !self.primary {
+            return; // the main bar reads the wallpaper; this one draws what it found
+        }
         let fw = 128u32;
         let fh = (fw as f64 * self.screen_h / self.screen_w).round().max(1.0) as u32;
         if let Some(fr) = gfx::wallpaper(fw, fh) {
@@ -1415,9 +1687,9 @@ fn white(a: u8) -> Paint<'static> {
     p
 }
 
-/// The foreground window is a window of this monitor's width that reaches the bar's bottom edge: a maximized one
+/// The foreground window is a window of this monitor's width that reaches this bar's bottom edge: a maximized one
 /// (Windows keeps it under the AppBar space). GetWindowRect includes the invisible resize border, hence the slack.
-unsafe fn covers_bar(bar_px: i32) -> bool {
+unsafe fn covers_bar(mon: HMONITOR, m: RECT, bar_px: i32) -> bool {
     let fg = GetForegroundWindow();
     if fg.0.is_null() || shell::window_pid(fg) == std::process::id() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
         return false;
@@ -1431,20 +1703,14 @@ unsafe fn covers_bar(bar_px: i32) -> bool {
     if ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) {
         return false;
     }
-    // the bar lives on the primary monitor only
-    let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-    if MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != primary {
-        return false;
-    }
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !GetMonitorInfoW(primary, &mut mi).as_bool() {
+    // the window has to be on this bar's screen, not on another one
+    if MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != mon {
         return false;
     }
     let mut r = RECT::default();
     if GetWindowRect(fg, &mut r).is_err() {
         return false;
     }
-    let m = mi.rcMonitor;
     const SLACK: i32 = 16; // the invisible border of a maximized window
     r.left <= m.left + SLACK && r.right >= m.right - SLACK && r.top <= m.top + bar_px + 2 && r.bottom > m.top + bar_px
 }
@@ -1457,6 +1723,31 @@ fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
         if let Some(r) = Rect::from_xywh(x + i * cell + m, mid - s / 2.0 + j * cell + m, cell - 2.0 * m, cell - 2.0 * m) {
             pm.fill_rect(r, &white(255), Transform::identity(), None);
         }
+    }
+}
+
+/// A screen on a stand with a window on it: "show desktop". Stroked rather than a font glyph, so it reads the
+/// same whatever the interface font is.
+fn draw_show_desktop(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
+    let stroke = Stroke { width: (1.3 * dpi).max(1.0), line_join: LineJoin::Round, line_cap: LineCap::Round, ..Default::default() };
+    let (w, h) = (16.0 * dpi, 9.5 * dpi);
+    let top = mid - (h + 3.0 * dpi) / 2.0;
+    let inset = stroke.width / 2.0;
+    if let Some(p) = gfx::rrect(x + inset, top + inset, w - stroke.width, h - stroke.width, 2.0 * dpi) {
+        pm.stroke_path(&p, &white(255), &stroke, Transform::identity(), None);
+    }
+    // the stand: a short post and the foot
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + w / 2.0, top + h);
+    pb.line_to(x + w / 2.0, top + h + 1.6 * dpi + inset);
+    pb.move_to(x + w / 2.0 - 2.6 * dpi, top + h + 1.6 * dpi + inset);
+    pb.line_to(x + w / 2.0 + 2.6 * dpi, top + h + 1.6 * dpi + inset);
+    if let Some(p) = pb.finish() {
+        pm.stroke_path(&p, &white(255), &stroke, Transform::identity(), None);
+    }
+    // the window that is about to be pushed aside
+    if let Some(p) = gfx::rrect(x + 3.2 * dpi, top + 2.4 * dpi, 6.4 * dpi, 4.2 * dpi, 0.9 * dpi) {
+        pm.fill_path(&p, &white(220), FillRule::Winding, Transform::identity(), None);
     }
 }
 
