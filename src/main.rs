@@ -242,7 +242,9 @@ impl App {
             if let Some(b) = self.bar.as_mut() {
                 b.set_hidden(on);
             }
-            if on {
+            if on && self.genie.is_none() {
+                // Genie's pause(true) already drops the device; without Genie, only ask the driver to
+                // reclaim what it can
                 gfx::trim_ui_d3d();
             }
             if !on {
@@ -635,6 +637,11 @@ impl App {
                 if primary && matches!(de, DockEv::WallpaperTick) {
                     let cfg = self.dock.config().clone();
                     self.wallpaper.tick(&cfg, self.fullscreen);
+                    // this 60 s tick is the only timer MacDock runs: ride it to hand an idle Genie
+                    // GPU device back instead of adding one
+                    if let Some(g) = self.genie.as_mut() {
+                        g.maybe_drop_idle_gpu(false);
+                    }
                 }
                 if !primary && matches!(de, DockEv::DisplayChanged) {
                     // A DPI change can be delivered only to the window on the affected monitor.

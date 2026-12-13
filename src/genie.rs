@@ -794,6 +794,10 @@ pub struct Genie {
     gpu: Option<Gpu>,
     gpu_area: Option<R>, // GPU path: where the overlay sits on screen
     gpu_tried: bool,
+    /// When the GPU device last went idle. `None` while an animation or a held minimize-button frame
+    /// still needs it; a device that stays idle for 30 s is dropped so the iGPU driver gives its
+    /// memory and worker threads back.
+    gpu_idle_since: Option<Instant>,
     original_min_animate: Option<bool>,
     paused: bool,
     stores: u32,
@@ -813,7 +817,7 @@ impl Genie {
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
             hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, armed: None, surface: None,
-            gpu: None, gpu_area: None, gpu_tried: false, original_min_animate: None, paused: false, stores: 0,
+            gpu: None, gpu_area: None, gpu_tried: false, gpu_idle_since: None, original_min_animate: None, paused: false, stores: 0,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(),
         }
     }
@@ -831,6 +835,7 @@ impl Genie {
 
     pub fn stop(&mut self) {
         stop_mouse_hook();
+        self.maybe_drop_idle_gpu(true);
         if let Some(on) = self.original_min_animate.take() {
             set_min_animate(on);
         }
@@ -841,6 +846,33 @@ impl Genie {
 
     pub fn busy(&self) -> bool {
         self.anim.is_some()
+    }
+
+    /// Whether something on screen still needs the GPU overlay: a playing animation, or a frame the
+    /// user is holding by keeping a minimize button down.
+    fn is_active(&self) -> bool {
+        self.anim.is_some() || self.armed.is_some()
+    }
+
+    /// Drop the GPU device after the genie has been idle for 30 s (`force`: drop it now, e.g. a game
+    /// just went fullscreen). The D3D11 device is rebuilt on demand by the next animation.
+    pub fn maybe_drop_idle_gpu(&mut self, force: bool) {
+        if self.is_active() {
+            self.gpu_idle_since = None;
+            return;
+        }
+        let expired = self.gpu_idle_since.is_some_and(|t| t.elapsed().as_secs() >= 30);
+        if force || expired {
+            if let Some(mut g) = self.gpu.take() {
+                g.release_texture();
+                g.release_buffers();
+                drop(g); // the device clone first…
+            }
+            crate::gfx::drop_ui_d3d(); // …then the thread's own reference, so the refcount reaches zero
+            self.gpu_area = None;
+            self.gpu_tried = false; // the next animation builds a device again
+            self.gpu_idle_since = None;
+        }
     }
 
     /// Game mode: no mouse hook in the input path, no screen captures, drop what can be captured again.
@@ -856,9 +888,7 @@ impl Genie {
                 self.disarm();
                 self.snaps.retain(|&k, _| IsIconic(hwnd_of(k)).as_bool());
                 self.surface = None;
-                self.gpu = None; // no GPU memory held while a game runs
-                self.gpu_area = None;
-                self.gpu_tried = false;
+                self.maybe_drop_idle_gpu(true); // no GPU memory held while a game runs
             } else {
                 start_mouse_hook();
                 SetTimer(self.hwnd, TIMER_CAPTURE, 6000, None);
@@ -1019,10 +1049,15 @@ impl Genie {
     /// Make sure the surface covers `area` (screen pixels).
     fn ensure_surface(&mut self, area: R) {
         let area = area.grow(MARGIN_MAX); // room for the shadows
-        if !self.gpu_tried {
+        // the device is built on the first animation that needs it, not at startup: a Mac that never
+        // plays a genie animation never loads the iGPU driver's private memory at all
+        if self.gpu.is_none() && !self.gpu_tried {
             self.gpu_tried = true;
             match Gpu::new() {
-                Ok(g) => self.gpu = Some(g),
+                Ok(g) => {
+                    self.gpu = Some(g);
+                    self.gpu_idle_since = None;
+                }
                 Err(e) => log(&format!("GPU genie unavailable, using the CPU: {e}")),
             }
         }
@@ -1127,6 +1162,9 @@ impl Genie {
                 g.release_texture();
                 g.release_buffers();
             }
+        }
+        if self.gpu.is_some() {
+            self.gpu_idle_since = Some(Instant::now()); // nothing is on screen any more
         }
         self.gpu_area = None; // set_area rebuilds the buffers for the next animation
         self.surface = None;
@@ -1477,9 +1515,7 @@ impl Genie {
             },
             GenieEv::Display => {
                 self.surface = None;
-                self.gpu = None; // the adapter may have changed with the displays
-                self.gpu_area = None;
-                self.gpu_tried = false;
+                self.maybe_drop_idle_gpu(true); // the adapter may have changed with the displays
             }
         }
     }
@@ -1527,6 +1563,21 @@ mod bench {
                 px = grab(r, w).unwrap().width();
             }
             println!("max {w}: {px} px wide, {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        }
+    }
+
+    /// The idle reaper drops the device; the very next animation must be able to build a new one even
+    /// though the window class is still registered (ERROR_CLASS_ALREADY_EXISTS).
+    /// cargo test --locked gpu_rebuild_after_drop -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn gpu_rebuild_after_drop() {
+        for i in 0..3 {
+            let g = Gpu::new().unwrap_or_else(|e| panic!("rebuild {i} failed: {e}"));
+            let hwnd = g.hwnd;
+            drop(g);
+            assert!(!unsafe { IsWindow(hwnd).as_bool() }, "window {i} outlived its Gpu");
+            crate::gfx::drop_ui_d3d();
         }
     }
 

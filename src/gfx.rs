@@ -1476,3 +1476,19 @@ pub fn trim_ui_d3d() {
         }
     });
 }
+
+/// Tear the UI thread's D3D11 device down for good, so the iGPU driver hands back its private memory
+/// and worker threads; the next `d3d()` call builds a fresh device on demand.
+pub fn drop_ui_d3d() {
+    D3D.with(|c| {
+        if let Some((dev, ctx)) = c.borrow_mut().take() {
+            unsafe {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+            trim_d3d(&dev);
+            drop(ctx);
+            drop(dev);
+        }
+    });
+}

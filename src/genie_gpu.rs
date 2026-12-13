@@ -119,7 +119,10 @@ impl Gpu {
         unsafe {
             let hinst = GetModuleHandleW(None)?;
             let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: w!("MacDockGenieGpu"), ..Default::default() };
-            RegisterClassW(&wc);
+            // The class lives until the process exits, so a device built after an earlier one was torn
+            // down reports ERROR_CLASS_ALREADY_EXISTS here. CreateWindowExW below still finds the class,
+            // so a second, third… device builds normally; only a first-ever failure would matter.
+            let _ = RegisterClassW(&wc);
             // layered + transparent = click-through; with no redirection bitmap the layered part costs nothing
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
