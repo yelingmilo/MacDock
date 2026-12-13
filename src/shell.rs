@@ -697,6 +697,48 @@ pub fn pick_icon_file(owner: HWND) -> Option<String> {
     }
 }
 
+/// Native folder / ZIP pickers for wallpaper sources.
+pub fn pick_wallpaper_folder(owner: HWND) -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::FOS_PICKFOLDERS;
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(FOS_PICKFOLDERS).ok()?;
+        d.SetTitle(PCWSTR(wide(crate::i18n::t("Choose wallpaper folder")).as_ptr())).ok()?;
+        d.Show(owner).ok()?;
+        let item = d.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s
+    }
+}
+
+pub fn pick_wallpaper_zip(owner: HWND) -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let name = wide(crate::i18n::t("ZIP wallpaper packages"));
+        let all = wide(crate::i18n::t("All files"));
+        let types = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.zip") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
+        ];
+        d.SetFileTypes(&types).ok()?;
+        d.SetTitle(PCWSTR(wide(crate::i18n::t("Choose wallpaper ZIP")).as_ptr())).ok()?;
+        d.Show(owner).ok()?;
+        let item = d.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s
+    }
+}
+
 #[cfg(test)]
 mod launch_fallback {
     #[test]

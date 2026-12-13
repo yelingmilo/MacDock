@@ -41,6 +41,7 @@ const TIMER_BACKDROP_RECHECK: usize = 6;
 const TIMER_WALLPAPER: usize = 7;
 /// after a wallpaper change: look again while the new one fades in
 const TIMER_WALLPAPER_SETTLE: usize = 8;
+const TIMER_SLIDESHOW: usize = 10;
 /// Christmas: a step of the brushed-off snow growing back
 const TIMER_SNOW: usize = 9;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
@@ -88,6 +89,7 @@ pub enum DockEv {
     DropFiles(Vec<String>, i32, i32),
     /// a card of the window fan was clicked: bring this window up
     FanPick(isize),
+    WallpaperTick,
 }
 
 /// What the dock wants done by the app around it.
@@ -142,6 +144,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             TIMER_TOASTS => ev(h, DockEv::Toasts),
             TIMER_WALLPAPER => ev(h, DockEv::WallpaperCheck),
             TIMER_WALLPAPER_SETTLE => ev(h, DockEv::WallpaperSettle),
+            TIMER_SLIDESHOW => ev(h, DockEv::WallpaperTick),
             TIMER_SNOW => ev(h, DockEv::Wake),
             TIMER_BACKDROP_RECHECK => {
                 let _ = KillTimer(h, TIMER_BACKDROP_RECHECK);
@@ -504,6 +507,7 @@ impl Dock {
         unsafe {
             SetTimer(self.hwnd, TIMER_REFRESH, 700, None);
             SetTimer(self.hwnd, TIMER_WALLPAPER, 5_000, None);
+            SetTimer(self.hwnd, TIMER_SLIDESHOW, 60_000, None);
             if self.cfg.auto_hide {
                 SetTimer(self.hwnd, TIMER_EDGE, 60, None);
             }
@@ -2435,6 +2439,7 @@ impl Dock {
                     unsafe { let _ = KillTimer(self.hwnd, TIMER_WALLPAPER_SETTLE); }
                 }
             }
+            DockEv::WallpaperTick => {}
             DockEv::WallpaperCheck => {
                 // a render of the desktop takes ~40 ms: not while the dock is animating, or hidden
                 if !self.hidden && !self.awake && self.reload_frost_if_changed() {
