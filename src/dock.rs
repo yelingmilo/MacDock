@@ -138,7 +138,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_RBUTTONUP => ev(h, DockEv::RightUp),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         crate::preview::WM_PREVIEW_POINTER => ev(h, DockEv::Wake),
-        WM_CLIPBOARDUPDATE => crate::clipboard::on_update(h),
+        WM_CLIPBOARDUPDATE => {
+            crate::clipboard::on_update(h);
+            return LRESULT(0);
+        }
         WM_TIMER => match w.0 {
             TIMER_REFRESH => ev(h, DockEv::Refresh),
             TIMER_DISPLAY => ev(h, DockEv::DisplaySettled),

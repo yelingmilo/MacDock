@@ -152,7 +152,7 @@ pub fn show(
             continue;
         }
         cards.push(Card {
-            hwnd: *source as isize,
+            hwnd: source.0 as isize,
             thumbnail,
             bounds,
             title: title.clone(),
@@ -327,8 +327,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ =
                             PostMessageW(HWND(target as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
                     } else {
-                        let _ = ShowWindow(HWND(target as *mut _), SW_RESTORE);
-                        let _ = SetForegroundWindow(HWND(target as *mut _));
+                        let target = HWND(target as *mut _);
+                        if IsIconic(target).as_bool() {
+                            let _ = ShowWindow(target, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(target);
                     }
                 }
                 hide();

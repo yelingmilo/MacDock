@@ -200,10 +200,10 @@ unsafe fn send_query(hwnd: HWND) {
     ACTIVE_REPLY_ID.store(pending.generation as u32 as u64, Ordering::Release);
     let mut wide: Vec<u16> = pending.query.encode_utf16().collect();
     wide.push(0);
-    let mut bytes = Vec::with_capacity(20 + wide.len() * 2);
+    let mut bytes = Vec::with_capacity(28 + wide.len() * 2);
+    bytes.extend_from_slice(&(hwnd.0 as usize).to_le_bytes());
+    bytes.extend_from_slice(&(pending.generation as usize).to_le_bytes());
     for value in [
-        hwnd.0 as usize as u32,
-        pending.generation as u32,
         4u32, // EVERYTHING_IPC_MATCHPATH
         0u32,
         MAX_RESULTS as u32,

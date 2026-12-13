@@ -497,7 +497,10 @@ impl Spotlight {
             (files.first().map_or(u8::MAX, |f| f.0), 2, files.iter().map(|f| Hit::File(f.1)).collect()),
         ];
         groups.sort_by_key(|g| g.0);
-        let mut left = MAX_ROWS - usize::from(self.sum.is_some()) - everything_count;
+        let mut left = MAX_ROWS
+            .saturating_sub(usize::from(self.sum.is_some()))
+            .saturating_sub(everything_count)
+            .saturating_sub(1); // keep the final web-search row within MAX_ROWS
         let mut take = [0usize; 3];
         for (gi, g) in groups.iter().enumerate() {
             take[gi] = g.2.len().min(g.1).min(left);
