@@ -1,21 +1,24 @@
 //! GPU path for the genie: the snapshot is uploaded once as a texture and every frame only the 48-row strip
-//! mesh (98 vertices) is drawn with D3D11 into a composition swap chain shown by DirectComposition. Nothing
-//! is copied through the CPU per frame, so a full-screen window costs the same as a small one. Edges are
-//! anti-aliased in the pixel shader (`fwidth` coverage), drawn straight into the back buffer: a 4x MSAA
-//! target cost ~75 MB for a maximized window on an iGPU, for edges one pixel wide.
-//! The window has no redirection bitmap: DWM composes our swap chain straight from the GPU.
+//! mesh (98 vertices) is drawn with D3D11 into an offscreen render target. The frame is then copied through a
+//! staging texture into a top-down GDI DIB and pushed to the layered overlay window with UpdateLayeredWindow.
+//!
+//! No DXGI swap chain and no DirectComposition device is ever created: those are what make the desktop
+//! compositor hand the window over to a vendor overlay path, which is how a driver's capture/overlay module
+//! (nvwgf2umx / nvspcap64) ends up loaded and resident in this process. A plain layered window costs one CPU
+//! copy per frame instead 鈥?a few hundred microseconds for a maximized window 鈥?and nothing is kept alive
+//! between animations. Edges are anti-aliased in the pixel shader (`fwidth` coverage).
 
+use std::ffi::c_void;
 use std::sync::Arc;
 
 use tiny_skia::Pixmap;
-use windows::core::{s, w, Interface, PCSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{s, w, PCSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -51,6 +54,7 @@ float4 ps(P p) : SV_TARGET {
         float ds = box(px - half_ - float2(0.0, drop), half_, radius);
         sh = shadow * (0.5 - 0.5 * tanh(0.8 * ds / sigma)); // a blurred edge, about erfc
     }
+    // premultiplied: colour already carries the coverage and the fade, the way AC_SRC_ALPHA wants it
     return float4(c * inside, inside + (1.0 - inside) * sh) * alpha;
 }
 "#;
@@ -87,10 +91,19 @@ pub struct Gpu {
     pub hwnd: HWND,
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    swap: IDXGISwapChain1,
-    _dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    /// what the mesh is drawn into (B8G8R8A8, one sample: the shader antialiases the edges itself)
+    rt: Option<ID3D11Texture2D>,
+    rtv: Option<ID3D11RenderTargetView>,
+    /// CPU-readable copy of `rt`: GDI cannot read a render target directly
+    staging: Option<ID3D11Texture2D>,
+    /// the DIB UpdateLayeredWindow shows: `bits` is top-down BGRA, one row of `size.0 * 4` bytes
+    mem_dc: HDC,
+    dib: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    /// where the overlay sits on the virtual screen (screen pixels)
+    pos: (i32, i32),
+    size: (u32, u32),
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     layout: ID3D11InputLayout,
@@ -99,7 +112,6 @@ pub struct Gpu {
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
-    size: (u32, u32),
     tex: Vec<(usize, ID3D11ShaderResourceView)>, // keyed by the snapshot's address, newest last
 }
 
@@ -120,14 +132,14 @@ impl Gpu {
             let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: w!("MacDockGenieGpu"), ..Default::default() };
             // The class lives until the process exits, so a device built after an earlier one was torn
             // down reports ERROR_CLASS_ALREADY_EXISTS here. CreateWindowExW below still finds the class,
-            // so a second, third… device builds normally; only a first-ever failure would matter.
+            // so a second, third鈥?device builds normally; only a first-ever failure would matter.
             let _ = RegisterClassW(&wc);
-            // layered + transparent = click-through; with no redirection bitmap the layered part costs nothing
+            // layered + transparent = click-through; the pixels arrive through UpdateLayeredWindow, so the
+            // window must not be WS_EX_NOREDIRECTIONBITMAP (that is the compositor fast path we removed)
             let hwnd = CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 w!("MacDockGenieGpu"), w!("MacDock Genie"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None,
             )?;
-            let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
             match Self::build(hwnd) {
                 Ok(g) => Ok(g),
                 Err(e) => {
@@ -141,20 +153,6 @@ impl Gpu {
     unsafe fn build(hwnd: HWND) -> windows::core::Result<Gpu> {
         // the process-wide device the glass backdrop uses too: a second one cost ~50 MB and ~50 driver threads
         let (dev, ctx) = crate::gfx::d3d().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-        let dxgi: IDXGIDevice = dev.cast()?;
-        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: 8, Height: 8, Format: FMT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
-        };
-        let swap = factory.CreateSwapChainForComposition(&dev, &desc, None)?;
-        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-        let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-        let visual = dcomp.CreateVisual()?;
-        visual.SetContent(&swap)?;
-        target.SetRoot(&visual)?;
-        dcomp.Commit()?;
 
         let vsb = compile(s!("vs"), s!("vs_4_0"))?;
         let psb = compile(s!("ps"), s!("ps_4_0"))?;
@@ -194,7 +192,7 @@ impl Gpu {
         )?;
         let mut raster = None;
         dev.CreateRasterizerState(
-            &D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, MultisampleEnable: true.into(), DepthClipEnable: true.into(), ..Default::default() },
+            &D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, MultisampleEnable: false.into(), DepthClipEnable: true.into(), ..Default::default() },
             Some(&mut raster),
         )?;
         // premultiplied "over": windows in front cover those behind, corners and shadows blend
@@ -207,10 +205,10 @@ impl Gpu {
         let mut blend = None;
         dev.CreateBlendState(&bd, Some(&mut blend))?;
         Ok(Gpu {
-            hwnd, dev, ctx, swap, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(),
+            hwnd, dev, ctx, rt: None, rtv: None, staging: None, mem_dc: CreateCompatibleDC(None), dib: HBITMAP::default(),
+            old: HGDIOBJ::default(), bits: std::ptr::null_mut(), pos: (0, 0), size: (0, 0), vs: vs.unwrap(), ps: ps.unwrap(),
             layout: layout.unwrap(), vbuf: vbuf.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(), raster: raster.unwrap(),
-            blend: blend.unwrap(),
-            size: (8, 8), tex: Vec::new(),
+            blend: blend.unwrap(), tex: Vec::new(),
         })
     }
 
@@ -218,13 +216,81 @@ impl Gpu {
     pub fn set_area(&mut self, x: i32, y: i32, w: u32, h: u32) -> windows::core::Result<()> {
         unsafe {
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE)?;
-            if self.size != (w, h) {
-                self.ctx.OMSetRenderTargets(None, None);
-                self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-                self.size = (w, h);
-            }
+        }
+        self.pos = (x, y);
+        if self.size != (w, h) {
+            self.rebuild(w, h)?;
         }
         Ok(())
+    }
+
+    /// New render target, staging texture and DIB for `w` x `h`.
+    fn rebuild(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
+        let (w, h) = (w.max(1), h.max(1));
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.release_targets();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: FMT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, CPUAccessFlags: 0, MiscFlags: 0,
+            };
+            let mut rt = None;
+            self.dev.CreateTexture2D(&desc, None, Some(&mut rt))?;
+            let rt = rt.unwrap();
+            let mut rtv = None;
+            self.dev.CreateRenderTargetView(&rt, None, Some(&mut rtv))?;
+            let mut st = None;
+            self.dev.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..desc },
+                None, Some(&mut st),
+            )?;
+            let bmp = self.new_dib(w, h)?;
+            self.rt = Some(rt);
+            self.rtv = Some(rtv.unwrap());
+            self.staging = Some(st.unwrap());
+            self.dib = bmp.0;
+            self.old = bmp.1;
+            self.bits = bmp.2;
+            self.size = (w, h);
+        }
+        Ok(())
+    }
+
+    /// A top-down 32 bpp DIB selected into `mem_dc`: (bitmap, the bitmap it replaced, its pixels).
+    unsafe fn new_dib(&self, w: u32, h: u32) -> windows::core::Result<(HBITMAP, HGDIOBJ, *mut u8)> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let old = SelectObject(self.mem_dc, dib);
+        Ok((dib, old, bits as *mut u8))
+    }
+
+    /// Drop the render target, staging texture and DIB, in that order: the DIB goes back to the DC's old
+    /// bitmap before it is deleted, so no GDI handle leaks.
+    unsafe fn release_targets(&mut self) {
+        self.rt = None;
+        self.rtv = None;
+        self.staging = None;
+        if !self.dib.is_invalid() {
+            SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(self.dib);
+            self.dib = HBITMAP::default();
+            self.old = HGDIOBJ::default();
+            self.bits = std::ptr::null_mut();
+        }
+        self.size = (0, 0);
     }
 
     /// Upload the snapshot unless it is the one already on the GPU. Mipmapped, so the shrink into the icon
@@ -271,22 +337,19 @@ impl Gpu {
     /// (left, right, y) in screen pixels around the window grown by `look.margin`; `origin` is the overlay's
     /// top-left. `alpha` fades them all.
     pub fn draw_many(&mut self, meshes: &[(&Arc<Pixmap>, &[(f64, f64, f64)], Look)], origin: (f64, f64), alpha: f32) -> windows::core::Result<()> {
-        if self.size.0 <= 1 || self.size.1 <= 1 {
+        let (Some(rt), Some(rtv), Some(staging)) = (self.rt.clone(), self.rtv.clone(), self.staging.clone()) else {
+            return Ok(());
+        };
+        if self.size.0 <= 1 || self.size.1 <= 1 || self.bits.is_null() {
             return Ok(());
         }
         // upload first: a new snapshot's mip generation runs on the same context
         let srvs = meshes.iter().map(|(img, _, _)| self.texture(img)).collect::<windows::core::Result<Vec<_>>>()?;
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            // draw straight into the swap chain's back buffer: no multisampled or offscreen target is
-            // allocated, which was most of the animation-time peak (~100 MB for a maximized window)
-            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            let mut rtv = None;
-            self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-            let rtv = rtv.unwrap();
             self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
             self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.size.0 as f32, Height: self.size.1 as f32, MaxDepth: 1.0, ..Default::default()
             }]));
@@ -322,9 +385,31 @@ impl Gpu {
                 self.ctx.Draw((rows.len() * 2) as u32, 0);
             }
             self.ctx.OMSetRenderTargets(None, None);
-            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            // hand the frame to the CPU: the render target is GPU-only, so it is copied into the staging
+            // texture and then row by row into the DIB (Map waits for the copy to finish)
+            self.ctx.CopyResource(&staging, &rt);
+            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let row = (self.size.0 * 4) as usize;
+            for y in 0..self.size.1 as usize {
+                let src = (m.pData as *const u8).add(y * m.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(src, self.bits.add(y * row), row);
+            }
+            self.ctx.Unmap(&staging, 0);
+            self.present()?;
         }
         Ok(())
+    }
+
+    /// Push the DIB to the layered overlay, at `pos`, `size` pixels.
+    unsafe fn present(&self) -> windows::core::Result<()> {
+        if self.dib.is_invalid() {
+            return Ok(());
+        }
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let dst = POINT { x: self.pos.0, y: self.pos.1 };
+        let size = SIZE { cx: self.size.0 as i32, cy: self.size.1 as i32 };
+        let src = POINT::default();
+        UpdateLayeredWindow(self.hwnd, HDC::default(), Some(&dst), Some(&size), self.mem_dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA)
     }
 
     /// Drop the snapshot texture (it can be large) once an animation is over.
@@ -332,17 +417,15 @@ impl Gpu {
         self.tex.clear();
     }
 
-    /// Shrink the swap chain once an animation is over. It is sized to the animated window (a maximized
-    /// one costs ~15 MB of video memory on an iGPU, where that is system RAM), and growing it again on
-    /// the next animation takes a few milliseconds.
+    /// Drop the render target, staging texture and DIB once an animation is over: they are sized to the
+    /// animated window (a maximized one is ~8 MB of DIB plus the same again on the GPU), and rebuilding them
+    /// on the next animation takes a few milliseconds.
     pub fn release_buffers(&mut self) {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx.ClearState();
             self.ctx.Flush();
-            if self.swap.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
-                self.size = (1, 1);
-            }
+            self.release_targets();
         }
         crate::gfx::trim_d3d(&self.dev);
     }
@@ -351,7 +434,10 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
+            self.release_targets();
+            let _ = DeleteDC(self.mem_dc);
             let _ = DestroyWindow(self.hwnd);
         }
+        crate::gfx::trim_d3d(&self.dev);
     }
 }
