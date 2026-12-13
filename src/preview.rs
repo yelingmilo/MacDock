@@ -239,6 +239,14 @@ pub fn open_for(key: &str) -> bool {
     STATE.with(|state| state.borrow().as_ref().is_some_and(|p| p.key == key))
 }
 
+pub fn owner_key() -> Option<String> {
+    STATE.with(|state| state.borrow().as_ref().map(|p| p.key.clone()))
+}
+
+pub fn rect() -> Option<RECT> {
+    STATE.with(|state| state.borrow().as_ref().map(|p| p.rect))
+}
+
 pub fn contains_cursor() -> bool {
     let hwnd = HOST.load(Ordering::Acquire);
     if hwnd == 0 || !is_open() {

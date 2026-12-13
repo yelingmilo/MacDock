@@ -12,7 +12,7 @@ use tiny_skia::{
     Point, Rect, SpreadMode, Stroke, Transform,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use crate::display::Display;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -138,10 +138,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_RBUTTONUP => ev(h, DockEv::RightUp),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         crate::preview::WM_PREVIEW_POINTER => ev(h, DockEv::Wake),
-        WM_CLIPBOARDUPDATE => {
-            crate::clipboard::on_update(h);
-            return LRESULT(0);
-        }
         WM_TIMER => match w.0 {
             TIMER_REFRESH => ev(h, DockEv::Refresh),
             TIMER_DISPLAY => ev(h, DockEv::DisplaySettled),
@@ -1959,7 +1955,44 @@ impl Dock {
         }
         let preview_over = crate::preview::contains_cursor();
         if crate::preview::is_open() {
-            if hovering || preview_over {
+            let cursor_keep = {
+                let (mx, my) = self.cursor();
+                let owner_key = crate::preview::owner_key();
+                let dock_icon = owner_key.as_deref().and_then(|key| self.items.iter().find(|it| it.key == key)).map(|it| {
+                    let (d, wx, wy) = (self.dpi, self.win_x(), self.win_y() + self.slide());
+                    let top = plate_bottom - PAD - it.size;
+                    RECT {
+                        left: ((wx + it.x) * d).round() as i32,
+                        top: ((wy + top) * d).round() as i32,
+                        right: ((wx + it.x + it.size) * d).round() as i32,
+                        bottom: ((wy + top + it.size) * d).round() as i32,
+                    }
+                });
+                let icon_keep = dock_icon.is_some_and(|r| {
+                    (mx as i32) >= r.left
+                        && (mx as i32) < r.right
+                        && (my as i32) >= r.top
+                        && (my as i32) < r.bottom
+                });
+                let preview_keep = crate::preview::rect().is_some_and(|r| {
+                    (mx as i32) >= r.left
+                        && (mx as i32) < r.right
+                        && (my as i32) >= r.top
+                        && (my as i32) < r.bottom
+                });
+                let bridge_keep = if let (Some(icon), Some(preview)) = (dock_icon, crate::preview::rect()) {
+                    let left = icon.left.min(preview.left).saturating_sub(8);
+                    let right = icon.right.max(preview.right).saturating_add(8);
+                    let top = preview.top;
+                    let bottom = icon.bottom;
+                    (mx as i32) >= left
+                        && (mx as i32) < right
+                        && (my as i32) >= top
+                        && (my as i32) < bottom
+                } else { false };
+                icon_keep || preview_keep || bridge_keep
+            };
+            if cursor_keep || preview_over {
                 self.preview_leave = None;
                 if self.preview_timer {
                     unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
@@ -1968,12 +2001,12 @@ impl Dock {
             } else {
                 let left = self.preview_leave.get_or_insert(now);
                 let elapsed = left.elapsed();
-                if elapsed >= Duration::from_millis(180) {
+                if elapsed >= Duration::from_millis(260) {
                     crate::preview::hide();
                     self.preview_leave = None;
                     self.preview_timer = false;
                 } else if !self.preview_timer {
-                    let remaining = 180u32.saturating_sub(elapsed.as_millis() as u32).max(1);
+                    let remaining = 260u32.saturating_sub(elapsed.as_millis() as u32).max(1);
                     unsafe { SetTimer(self.hwnd, TIMER_PREVIEW, remaining, None); }
                     self.preview_timer = true;
                 }
@@ -2011,6 +2044,28 @@ impl Dock {
             return;
         };
         let key = self.items[i].key.clone();
+        if crate::preview::is_open() && crate::preview::owner_key().as_deref() != Some(key.as_str()) {
+            let it = &self.items[i];
+            let (d, wx, wy) = (self.dpi, self.win_x(), self.win_y() + self.slide());
+            let top = plate_bottom - PAD - it.size;
+            let anchor = windows::Win32::Foundation::RECT {
+                left: ((wx + it.x) * d).round() as i32,
+                top: ((wy + top) * d).round() as i32,
+                right: ((wx + it.x + it.size) * d).round() as i32,
+                bottom: ((wy + top + it.size) * d).round() as i32,
+            };
+            crate::fan::hide();
+            crate::preview::show(
+                &it.key,
+                &it.wins.iter().map(|w| (w.hwnd.0 as isize, w.title.clone())).collect::<Vec<_>>(),
+                anchor,
+                self.display.rect,
+                d as f32,
+                self.hwnd.0 as isize,
+            );
+            self.preview_hover = Some((key, Instant::now(), true));
+            return;
+        }
         match &mut self.preview_hover {
             Some((k, since, done)) if *k == key => {
                 if *done || since.elapsed().as_secs_f64() < PREVIEW_DWELL {

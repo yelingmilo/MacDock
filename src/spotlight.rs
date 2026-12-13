@@ -39,8 +39,6 @@ enum Hit {
     App(usize),
     Setting(usize),
     File(usize),
-    Everything(usize),
-    Clip(usize),
     Web,
 }
 
@@ -445,25 +443,12 @@ impl Spotlight {
     }
 
     fn filter(&mut self) {
-        let raw = self.query.to_lowercase();
         let q = self.query.trim().to_lowercase();
         let keep = self.hits.get(self.sel).copied();
         self.hits.clear();
         self.sum = None;
         if q.is_empty() {
             self.sel = 0;
-            return;
-        }
-        if let Some(filter) = raw.strip_prefix("cb ").or_else(|| raw.strip_prefix("v ")) {
-            let filter = filter.trim();
-            self.hits = crate::clipboard::snapshot()
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| filter.is_empty() || entry.full.to_lowercase().contains(filter))
-                .take(MAX_ROWS)
-                .map(|(i, _)| Hit::Clip(i))
-                .collect();
-            self.sel = keep.and_then(|k| self.hits.iter().position(|&h| h == k)).unwrap_or(0).min(self.rows().saturating_sub(1));
             return;
         }
         self.sum = local_conversion(&q).or_else(|| calc(&q).map(format_number));
@@ -482,13 +467,6 @@ impl Spotlight {
         let mut files: Vec<(u8, usize)> =
             self.recent.iter().enumerate().filter_map(|(i, f)| rank(&f.name, &q).filter(|&r| r <= 3).map(|r| (r, i))).collect();
         files.sort();
-        let everything: Vec<(u8, usize)> = crate::everything::results_for(&q)
-            .iter()
-            .enumerate()
-            .filter_map(|(i, item)| rank(&item.name, &q).or_else(|| rank(&item.full_path, &q)).filter(|&r| r <= 3).map(|r| (r, i)))
-            .collect();
-        let everything_count = everything.len().min(3);
-
         // groups in the order of their best match (apps first on a tie), each sure of a few rows, the rest
         // shared out in that order
         let mut groups: Vec<(u8, usize, Vec<Hit>)> = vec![
@@ -499,7 +477,6 @@ impl Spotlight {
         groups.sort_by_key(|g| g.0);
         let mut left = MAX_ROWS
             .saturating_sub(usize::from(self.sum.is_some()))
-            .saturating_sub(everything_count)
             .saturating_sub(1); // keep the final web-search row within MAX_ROWS
         let mut take = [0usize; 3];
         for (gi, g) in groups.iter().enumerate() {
@@ -517,7 +494,6 @@ impl Spotlight {
         for (gi, g) in groups.iter().enumerate() {
             self.hits.extend(g.2.iter().take(take[gi]));
         }
-        self.hits.extend(everything.iter().take(3).map(|e| Hit::Everything(e.1)));
         self.hits.push(Hit::Web);
         let links: Vec<String> = self.hits.iter().filter_map(|h| if let Hit::File(i) = h { Some(self.recent[*i].link.clone()) } else { None }).collect();
         if !links.is_empty() {
@@ -544,12 +520,6 @@ impl Spotlight {
         self.hits.clear();
         self.sel = 0;
         self.blink = Instant::now();
-        let query = self.query.trim();
-        if self.query.to_ascii_lowercase().starts_with("cb ") || self.query.to_ascii_lowercase().starts_with("v ") {
-            crate::everything::query_async("");
-        } else {
-            crate::everything::query_async(query);
-        }
         self.filter();
         if self.motion {
             self.changed = Some(Instant::now());
@@ -571,8 +541,6 @@ impl Spotlight {
             }
             Some(&Hit::Setting(pi)) => Cmd::Launch(PAGES[pi].uri.to_string()),
             Some(&Hit::File(fi)) => Cmd::Launch(self.recent[fi].link.clone()),
-            Some(&Hit::Everything(i)) => crate::everything::results_for(&self.query).get(i).map_or(Cmd::None, |r| Cmd::Launch(r.full_path.clone())),
-            Some(&Hit::Clip(i)) => crate::clipboard::get(i).map_or(Cmd::None, |entry| Cmd::Copy(entry.full.to_string())),
             Some(Hit::Web) => Cmd::Launch(format!("https://www.google.com/search?q={}", encode(self.query.trim()))),
             None => Cmd::None,
         }
@@ -614,8 +582,6 @@ impl Spotlight {
         let view = self.h - BAR;
         let (hits, sel, q) = (self.hits.clone(), self.sel, self.query.trim().to_string());
         let (apps, recent, sum) = (&self.apps, &self.recent, self.sum.as_deref().unwrap_or(""));
-        let everything = crate::everything::results_for(&q);
-        let clips = crate::clipboard::snapshot();
         ui.layer(-PAD.0, BAR, cw + 2.0 * PAD.0, view, 1.0, 1.0, [0.0, 0.0, 0.0, 0.0], |ui| {
             ui.line(0.0, BAR + 0.5, cw, BAR + 0.5, 1.0, white(0x1F));
             let rise = (1.0 - a) * 6.0;
@@ -660,14 +626,6 @@ impl Spotlight {
                             None => ui.glyph(14.0, ty, if f.folder { '\u{E8B7}' } else { '\u{E8A5}' }, 18.0, white(fade(0xE0))),
                         }
                         (f.name.clone(), if f.folder { t("Folder") } else { t("Document") })
-                    }
-                    Hit::Everything(i) => {
-                        ui.glyph(14.0, ty, '\u{E8B7}', 18.0, white(fade(0xE0)));
-                        (everything.get(i).map_or_else(String::new, |item| item.name.clone()), t("File"))
-                    }
-                    Hit::Clip(i) => {
-                        ui.glyph(14.0, ty, '\u{E8C8}', 18.0, white(fade(0xE0)));
-                        (clips.get(i).map_or_else(String::new, |entry| entry.preview.to_string()), t("Clipboard"))
                     }
                     Hit::Web => {
                         ui.glyph(14.0, ty, '\u{E774}', 17.0, white(fade(0xE0)));

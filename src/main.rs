@@ -8,7 +8,6 @@
 
 mod backdrop;
 mod badges;
-mod clipboard;
 mod config;
 mod display;
 mod dock;
@@ -48,7 +47,6 @@ mod widget_data;
 mod widgets;
 mod fly_widgets;
 mod hang;
-mod everything;
 mod preview;
 mod winkey;
 mod wireless;
@@ -739,14 +737,22 @@ fn foreground_fullscreen_rect() -> Option<RECT> {
         if fg.0.is_null() || shell::window_pid(fg) == std::process::id() {
             return None;
         }
+        let ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+        if ex & WS_EX_TOOLWINDOW.0 as isize != 0
+            || ex & WS_EX_NOACTIVATE.0 as isize != 0
+            || ex & WS_EX_TRANSPARENT.0 as isize != 0
+        {
+            return None;
+        }
         // screenshot / screen tool overlays cover the screen for a moment; hiding for them made dock and bar
         // blink away on every Win+Shift+S. Tool windows (no taskbar button) are never a game either.
         if GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
             return None;
         }
-        const OVERLAYS: [&str; 9] = [
+        const OVERLAYS: [&str; 12] = [
             "ScreenClippingHost.exe", "SnippingTool.exe", "ScreenSketch.exe", "ShareX.exe", "Lightshot.exe",
             "Greenshot.exe", "PowerToys.ScreenRuler.exe", "PowerToys.PowerOCR.exe", "PowerToys.ColorPickerUI.exe",
+            "QuickLook.exe", "Quicker.exe", "Argus.exe",
         ];
         if shell::exe_name(shell::window_pid(fg)).is_some_and(|n| OVERLAYS.iter().any(|o| shell::eq_ic(o, &n))) {
             return None;
@@ -839,7 +845,6 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         taskbar::hide();
     }
     let hwnd = dock::create_window();
-    clipboard::register(hwnd);
     dropfiles::register(hwnd);
     let genie = cfg.genie.then(genie::Genie::new);
     let bar = cfg.menu_bar.then(|| {
@@ -888,6 +893,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
         .collect();
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
     unsafe {
         // Spotlight on Alt+Space (macOS has Cmd+Space; Win+Space is taken by the keyboard layouts)
@@ -904,6 +910,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 if msg.message == WM_HOTKEY {
                     push(Ev::Spotlight);
                 }
+                if taskbar_created != 0 && msg.message == taskbar_created && cfg.hide_taskbar {
+                    taskbar::keep_hidden();
+                    tray::broadcast();
+                }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -914,6 +924,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 }
                 if msg.message == WM_HOTKEY {
                     push(Ev::Spotlight);
+                }
+                if taskbar_created != 0 && msg.message == taskbar_created && cfg.hide_taskbar {
+                    taskbar::keep_hidden();
+                    tray::broadcast();
                 }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
                 let _ = TranslateMessage(&msg);
@@ -966,7 +980,6 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         }
         for d in &mut app.secondary { destroy_dock(d); }
         preview::hide();
-        clipboard::unregister(hwnd);
         app.dock.shutdown();
         dropfiles::unregister(hwnd);
         taskbar::restore(false);

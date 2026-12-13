@@ -85,7 +85,7 @@ fn told(exe: Option<&str>) -> bool {
 
 /// Ask every app to (re-)add its icons to whichever Shell_TrayWnd is on top now. The same top-level windows
 /// HWND_BROADCAST reaches, minus DONT_TELL's.
-fn broadcast() {
+pub fn broadcast() {
     struct S {
         shell: crate::shell::Shell,
         msg: u32,

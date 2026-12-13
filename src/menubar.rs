@@ -45,6 +45,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const VK_CONTROL: u8 = 0x11;
 const VK_SHIFT: u8 = 0x10;
 const VK_LWIN: u8 = 0x5B;
+const VK_D: u8 = 0x44;
 const VK_F11: u8 = 0x7A;
 
 pub enum BarEv {
@@ -118,6 +119,7 @@ enum Item {
     Search,
     Cc,
     Clock,
+    Desktop,
 }
 
 struct Slot {
@@ -874,6 +876,15 @@ impl MenuBar {
             Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, l, r)),
             Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, l, r)),
             Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, l, r)),
+            Item::Desktop => {
+                unsafe {
+                    keybd_event(VK_LWIN, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(VK_D, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(VK_D, 0, KEYEVENTF_KEYUP, 0);
+                    keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+                }
+                return None;
+            }
         }
     }
 
@@ -1197,6 +1208,7 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
             Item::Apps => self.text_w("\u{F0E2}", self.glyph_font(GLYPH_PX)),
             Item::Cc => 17.0,
             Item::Clock => self.text_w(&self.clock, self.font(400)),
+            Item::Desktop => self.text_w("\u{E71F}", self.glyph_font(GLYPH_PX)),
         }
     }
 
@@ -1218,7 +1230,7 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
         if self.battery.is_some() {
             right.push(Item::Battery);
         }
-        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock]);
+        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock, Item::Desktop]);
         let mut x = self.screen_w - SIDE;
         for it in right.into_iter().rev() {
             let w = self.content_w(it) + PAD_X * 2.0;
@@ -1315,6 +1327,7 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                 Item::Apps => self.draw_text(&mut content, "\u{F0E2}", self.glyph_font(GLYPH_PX), cx, mid),
                 Item::Cc => draw_cc(&mut content, cx, mid, dpi),
                 Item::Clock => self.draw_text(&mut content, &self.clock, self.font(400), cx, mid),
+                Item::Desktop => self.draw_text(&mut content, "\u{E71F}", self.glyph_font(GLYPH_PX), cx, mid),
             }
         }
         if text_dark {
