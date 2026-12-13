@@ -363,7 +363,11 @@ impl Shell {
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
                 let app_win = ex & WS_EX_APPWINDOW.0 != 0;
                 let owned = GetWindow(h, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false);
-                if !app_win && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned) {
+                if ex & WS_EX_TOOLWINDOW.0 != 0
+                    || ex & WS_EX_NOACTIVATE.0 != 0
+                    || ex & WS_EX_TRANSPARENT.0 != 0
+                    || (!app_win && owned)
+                {
                     continue;
                 }
                 let mut cloaked = 0u32;
@@ -384,6 +388,14 @@ impl Shell {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 if pid == me {
+                    continue;
+                }
+                if exe_name(pid).is_some_and(|exe| {
+                    let exe = exe.to_ascii_lowercase();
+                    exe.ends_with("quicklook.exe")
+                        || exe.ends_with("quicker.exe")
+                        || exe.ends_with("argus.exe")
+                }) {
                     continue;
                 }
                 let (mut exe, paumid) = self.process_info(pid);

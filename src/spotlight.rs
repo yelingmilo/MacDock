@@ -305,6 +305,68 @@ pub(crate) fn format_number(v: f64) -> String {
     if s == "-0" { "0".into() } else { s.to_string() }
 }
 
+fn local_conversion(q: &str) -> Option<String> {
+    let lower = q.trim().to_ascii_lowercase();
+    if let Some(value) = lower.strip_prefix("0x") {
+        return u128::from_str_radix(value, 16).ok().map(|n| n.to_string());
+    }
+    if let Some(value) = lower.strip_prefix("0b") {
+        return u128::from_str_radix(value, 2).ok().map(|n| n.to_string());
+    }
+    let (number, target) = lower.split_once(" to ")?;
+    let target = target.trim();
+    if matches!(target, "hex" | "hexadecimal" | "base16" | "bin" | "binary" | "base2" | "dec" | "decimal") {
+        let value = parse_integer(number.trim())?;
+        return Some(match target {
+            "hex" | "hexadecimal" | "base16" => format!("0x{value:x}"),
+            "bin" | "binary" | "base2" => format!("0b{value:b}"),
+            _ => value.to_string(),
+        });
+    }
+    convert_unit(number.trim(), target)
+}
+
+fn parse_integer(value: &str) -> Option<u128> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix("0x") {
+        u128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = value.strip_prefix("0b") {
+        u128::from_str_radix(bin, 2).ok()
+    } else {
+        value.parse().ok()
+    }
+}
+
+fn convert_unit(value: &str, target: &str) -> Option<String> {
+    let split = value.find(|c: char| c.is_ascii_alphabetic() || c == '°')?;
+    let number = value[..split].trim().parse::<f64>().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    let unit = value[split..].trim().trim_start_matches('°');
+    let target = target.trim().trim_start_matches('°');
+    let storage_scale = |u: &str| match u {
+        "b" | "byte" | "bytes" => Some((1.0, "B")),
+        "kb" => Some((1024.0, "KB")),
+        "mb" => Some((1024.0f64.powi(2), "MB")),
+        "gb" => Some((1024.0f64.powi(3), "GB")),
+        "tb" => Some((1024.0f64.powi(4), "TB")),
+        _ => None,
+    };
+    if let (Some((from, _)), Some((to, label))) = (storage_scale(unit), storage_scale(target)) {
+        let result = number * from / to;
+        return result.is_finite().then(|| format!("{} {label}", format_number(result)));
+    }
+    let (result, label) = match (unit, target) {
+        ("px", "rem") => (number / 16.0, "rem"),
+        ("rem", "px") => (number * 16.0, "px"),
+        ("c" | "celsius", "f" | "fahrenheit") => (number * 9.0 / 5.0 + 32.0, "°F"),
+        ("f" | "fahrenheit", "c" | "celsius") => ((number - 32.0) * 5.0 / 9.0, "°C"),
+        _ => return None,
+    };
+    result.is_finite().then(|| format!("{} {label}", format_number(result)))
+}
+
 // ------------------------------------------------------------------ the panel
 
 pub struct Spotlight {
@@ -389,7 +451,7 @@ impl Spotlight {
             self.sel = 0;
             return;
         }
-        self.sum = calc(&q).map(format_number);
+        self.sum = local_conversion(&q).or_else(|| calc(&q).map(format_number));
         let used = |spec: &str| self.used.iter().position(|u| u == spec).unwrap_or(usize::MAX);
         let mut apps: Vec<(u8, usize, usize, usize)> = self
             .apps
@@ -405,7 +467,6 @@ impl Spotlight {
         let mut files: Vec<(u8, usize)> =
             self.recent.iter().enumerate().filter_map(|(i, f)| rank(&f.name, &q).filter(|&r| r <= 3).map(|r| (r, i))).collect();
         files.sort();
-
         // groups in the order of their best match (apps first on a tie), each sure of a few rows, the rest
         // shared out in that order
         let mut groups: Vec<(u8, usize, Vec<Hit>)> = vec![
@@ -414,7 +475,9 @@ impl Spotlight {
             (files.first().map_or(u8::MAX, |f| f.0), 2, files.iter().map(|f| Hit::File(f.1)).collect()),
         ];
         groups.sort_by_key(|g| g.0);
-        let mut left = MAX_ROWS - usize::from(self.sum.is_some());
+        let mut left = MAX_ROWS
+            .saturating_sub(usize::from(self.sum.is_some()))
+            .saturating_sub(1); // keep the final web-search row within MAX_ROWS
         let mut take = [0usize; 3];
         for (gi, g) in groups.iter().enumerate() {
             take[gi] = g.2.len().min(g.1).min(left);
@@ -782,6 +845,17 @@ mod tests {
             Cmd::Copy(v) => assert_eq!(v, "144"),
             _ => panic!("enter on the sum should copy it"),
         }
+    }
+
+    #[test]
+    fn local_conversions_are_calculated_without_network_access() {
+        assert_eq!(local_conversion("0xff").as_deref(), Some("255"));
+        assert_eq!(local_conversion("0b11111111").as_deref(), Some("255"));
+        assert_eq!(local_conversion("255 to hex").as_deref(), Some("0xff"));
+        assert_eq!(local_conversion("10 MB to KB").as_deref(), Some("10240 KB"));
+        assert_eq!(local_conversion("32px to rem").as_deref(), Some("2 rem"));
+        assert_eq!(local_conversion("0 C to F").as_deref(), Some("32 °F"));
+        assert_eq!(local_conversion("32 F to C").as_deref(), Some("0 °C"));
     }
 
     #[test]
