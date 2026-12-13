@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute,
     DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMSBT_TRANSIENTWINDOW,
@@ -21,12 +21,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WM_PREVIEW_POINTER: u32 = WM_APP + 55;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MAX_CARDS: usize = 5;
-const HEADER: i32 = 44;
+/// Card width at 100 % scaling.
 const CARD_W: i32 = 224;
-const IMAGE_H: i32 = 126;
+/// Space between cards and around the grid at 100 % scaling.
 const GAP: i32 = 12;
-const MARGIN: i32 = 14;
-const CLOSE_SIZE: i32 = 28;
+const PAD: i32 = 14;
+/// Height of a card's title strip.
+const TITLE_H: i32 = 26;
+/// The per-card close button.
+const CLOSE: i32 = 22;
+const BORDER: i32 = 2;
 
 static HOST: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
@@ -42,7 +46,12 @@ struct Card {
     fallback: bool,
     /// The source's icon, borrowed from `WM_GETICON`/the class (never destroyed).
     icon: isize,
-    bounds: RECT,
+    /// The whole card, border included.
+    card: RECT,
+    /// Where the thumbnail (or the fallback plate) is drawn.
+    image: RECT,
+    /// The card's own close button, top-right of the image.
+    close: RECT,
     title: String,
 }
 
@@ -51,14 +60,14 @@ struct Preview {
     dock: isize,
     key: String,
     cards: Vec<Card>,
-    rect: RECT,
-    close: RECT,
-    header: i32,
-    margin: i32,
     scale: f32,
+    /// Card under the cursor, for the hover highlight.
+    hover: Option<usize>,
+    /// Card whose close button is under the cursor.
+    hover_close: Option<usize>,
 }
 
-/// Show live DWM thumbnails for up to five source windows.
+/// Show live DWM thumbnails for up to five source windows, one card each.
 pub fn show(
     key: &str,
     windows: &[(isize, String)],
@@ -76,74 +85,84 @@ pub fn show(
     }
     hide();
     let scale = scale.max(0.75);
-    let margin = (MARGIN as f32 * scale).round() as i32;
+    let pad = (PAD as f32 * scale).round() as i32;
     let gap = (GAP as f32 * scale).round() as i32;
-    let header = (HEADER as f32 * scale).round() as i32;
-    let card_w = (CARD_W as f32 * scale).round() as i32;
-    let image_h = (IMAGE_H as f32 * scale).round() as i32;
-    let close_size = (CLOSE_SIZE as f32 * scale).round() as i32;
-    let available_w = (monitor.right - monitor.left - margin * 2).max(1);
-    let max_fit = ((available_w + gap) / (100 + gap)).max(1) as usize;
-    let count = windows.len().min(MAX_CARDS).min(max_fit);
-    let card_w =
-        card_w.min(((available_w - margin * 2 - gap * (count as i32 - 1)) / count as i32).max(80));
-    let width = margin * 2 + count as i32 * card_w + (count as i32 - 1) * gap;
-    let height = header + image_h + margin;
-    let mut x = ((anchor.left + anchor.right) / 2 - width / 2).clamp(
-        monitor.left + 8,
-        (monitor.right - width - 8).max(monitor.left + 8),
-    );
-    let mut y = anchor.top - height - (8.0 * scale).round() as i32;
-    if y < monitor.top + 8 {
-        y = (anchor.bottom + (8.0 * scale).round() as i32).min(monitor.bottom - height - 8);
-    }
-    x = x.max(monitor.left + 8);
-    let rect = RECT {
-        left: x,
-        top: y,
-        right: x + width,
-        bottom: y + height,
-    };
-    let close = RECT {
-        left: width - margin - close_size,
-        top: (header - close_size) / 2,
-        right: width - margin,
-        bottom: (header + close_size) / 2,
-    };
-    let mut cards = Vec::new();
-    for (i, (source, title)) in windows.iter().take(count).enumerate() {
-        let source = HWND(*source as *mut _);
-        if !unsafe { IsWindow(source) }.as_bool() {
+    let title_h = (TITLE_H as f32 * scale).round() as i32;
+    let close_px = (CLOSE as f32 * scale).round() as i32;
+    let border = (BORDER as f32 * scale).round().max(1.0) as i32;
+
+    // Every listed window gets a card; only dead handles and duplicates are
+    // dropped, so an app with several windows previews all of them.
+    let mut sources: Vec<(isize, String)> = Vec::new();
+    for (handle, title) in windows {
+        if sources.len() == MAX_CARDS {
+            break;
+        }
+        if sources.iter().any(|(h, _)| h == handle) {
             continue;
         }
-        let left = margin + i as i32 * (card_w + gap);
-        let bounds = RECT {
+        if !unsafe { IsWindow(HWND(*handle as *mut _)) }.as_bool() {
+            continue;
+        }
+        sources.push((*handle, title.clone()));
+    }
+    if sources.is_empty() {
+        return;
+    }
+    let count = sources.len() as i32;
+    let available = (monitor.right - monitor.left - pad * 2).max(1);
+    // total_w = n * card_w + (n - 1) * gap + pad * 2, narrowed until it fits.
+    let fit_w = ((available - gap * (count - 1)) / count).max(80);
+    let card_w = ((CARD_W as f32 * scale).round() as i32).clamp(80, fit_w);
+    let image_h = ((card_w as f32) * 9.0 / 16.0).round() as i32;
+    let card_h = image_h + title_h;
+    let total_w = count * card_w + (count - 1) * gap + pad * 2;
+    let total_h = pad * 2 + card_h;
+
+    let mut x = ((anchor.left + anchor.right) / 2 - total_w / 2).clamp(
+        monitor.left + 8,
+        (monitor.right - total_w - 8).max(monitor.left + 8),
+    );
+    let mut y = anchor.top - total_h - 8;
+    if y < monitor.top + 8 {
+        y = (anchor.bottom + 8).min(monitor.bottom - total_h - 8);
+    }
+    if y < monitor.top + 8 {
+        y = monitor.top + 8;
+    }
+    x = x.max(monitor.left + 8);
+
+    let mut cards = Vec::with_capacity(count as usize);
+    for (i, (source, title)) in sources.into_iter().enumerate() {
+        let i = i as i32;
+        let left = pad + i * (card_w + gap);
+        let card = RECT {
             left,
-            top: header,
+            top: pad,
             right: left + card_w,
-            bottom: header + image_h,
+            bottom: pad + card_h,
+        };
+        let image = RECT {
+            left: card.left + border,
+            top: card.top + border,
+            right: card.right - border,
+            bottom: card.top + border + image_h,
+        };
+        let close = RECT {
+            left: image.right - close_px - 6,
+            top: image.top + 6,
+            right: image.right - 6,
+            bottom: image.top + 6 + close_px,
         };
         // A window can be listed yet not thumbnailable: an elevated window DWM
         // refuses, a minimized one whose source size is 0x0, or a hand-raised
-        // thumbnail that fails to update. Keep the card and draw the icon and
+        // thumbnail that fails to update. Keep the card and draw its icon and
         // title instead of dropping it, so hover stays predictable.
+        let source = HWND(source as *mut _);
         let mut thumbnail = 0;
         if let Ok(handle) = unsafe { DwmRegisterThumbnail(hwnd, source) } {
             if let Ok(size) = unsafe { DwmQueryThumbnailSourceSize(handle) } {
                 if size.cx > 0 && size.cy > 0 {
-                    let inset = (8.0 * scale).round() as i32;
-                    let inner_w = (card_w - inset * 2).max(1);
-                    let inner_h = (image_h - inset * 2).max(1);
-                    let factor =
-                        (inner_w as f64 / size.cx as f64).min(inner_h as f64 / size.cy as f64);
-                    let draw_w = (size.cx as f64 * factor).round() as i32;
-                    let draw_h = (size.cy as f64 * factor).round() as i32;
-                    let image = RECT {
-                        left: left + (card_w - draw_w) / 2,
-                        top: header + (image_h - draw_h) / 2,
-                        right: left + (card_w + draw_w) / 2,
-                        bottom: header + (image_h + draw_h) / 2,
-                    };
                     let props = DWM_THUMBNAIL_PROPERTIES {
                         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
                         rcDestination: image,
@@ -167,17 +186,12 @@ pub fn show(
             hwnd: source.0 as isize,
             thumbnail,
             fallback: thumbnail == 0,
-            icon: if thumbnail == 0 {
-                window_icon(source)
-            } else {
-                0
-            },
-            bounds,
-            title: title.clone(),
+            icon: if thumbnail == 0 { window_icon(source) } else { 0 },
+            card,
+            image,
+            close,
+            title,
         });
-    }
-    if cards.is_empty() {
-        return;
     }
 
     let corner = DWMWCP_ROUND;
@@ -202,11 +216,9 @@ pub fn show(
             dock,
             key: key.to_owned(),
             cards,
-            rect,
-            close,
-            header,
-            margin,
             scale,
+            hover: None,
+            hover_close: None,
         });
     });
     unsafe {
@@ -215,8 +227,8 @@ pub fn show(
             HWND_TOPMOST,
             x,
             y,
-            width,
-            height,
+            total_w,
+            total_h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -263,20 +275,27 @@ pub fn owner_key() -> Option<String> {
     STATE.with(|state| state.borrow().as_ref().map(|p| p.key.clone()))
 }
 
-pub fn rect() -> Option<RECT> {
-    STATE.with(|state| state.borrow().as_ref().map(|p| p.rect))
+/// The preview's screen rect, in physical pixels, straight from the window.
+pub fn window_rect() -> Option<RECT> {
+    if !is_open() {
+        return None;
+    }
+    let hwnd = HOST.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect).ok()? };
+    Some(rect)
 }
 
 pub fn contains_cursor() -> bool {
-    let hwnd = HOST.load(Ordering::Acquire);
-    if hwnd == 0 || !is_open() {
+    let Some(rect) = window_rect() else {
         return false;
-    }
+    };
     unsafe {
         let mut cursor = POINT::default();
-        let mut rect = RECT::default();
         GetCursorPos(&mut cursor).is_ok()
-            && GetWindowRect(HWND(hwnd as *mut _), &mut rect).is_ok()
             && cursor.x >= rect.left
             && cursor.x < rect.right
             && cursor.y >= rect.top
@@ -332,9 +351,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 dwHoverTime: 0,
             };
             let _ = TrackMouseEvent(&mut track);
+            let x = (lp.0 & 0xFFFF) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut changed = false;
+            STATE.with(|state| {
+                if let Some(preview) = state.borrow_mut().as_mut() {
+                    let hover = preview.cards.iter().position(|c| inside(c.card, x, y));
+                    let hover_close = preview
+                        .cards
+                        .iter()
+                        .position(|c| inside(c.close, x, y));
+                    if preview.hover != hover || preview.hover_close != hover_close {
+                        preview.hover = hover;
+                        preview.hover_close = hover_close;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            // The dock watches the pointer to decide whether the preview stays up.
             notify_dock();
         }
-        WM_MOUSELEAVE => notify_dock(),
+        WM_MOUSELEAVE => {
+            let mut changed = false;
+            STATE.with(|state| {
+                if let Some(preview) = state.borrow_mut().as_mut() {
+                    if preview.hover.is_some() || preview.hover_close.is_some() {
+                        preview.hover = None;
+                        preview.hover_close = None;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            notify_dock();
+        }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -344,25 +399,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let Some(preview) = state.as_ref() else {
                     return;
                 };
-                if msg == WM_LBUTTONUP && inside(preview.close, x, y) {
-                    action = Some((0isize, true));
-                } else if let Some(card) = preview.cards.iter().find(|c| inside(c.bounds, x, y)) {
-                    // A fallback card carries its own × in the top-right corner;
-                    // a left click there closes the source window.
-                    let spot = ((16.0 * preview.scale).round() as i32).max(12);
-                    let card_close = card.fallback
-                        && x >= card.bounds.right - spot - 8
-                        && y <= card.bounds.top + spot + 8;
-                    action = Some((card.hwnd, msg == WM_MBUTTONUP || card_close));
+                for card in &preview.cards {
+                    if inside(card.close, x, y) || (msg == WM_MBUTTONUP && inside(card.card, x, y)) {
+                        action = Some((card.hwnd, true));
+                        return;
+                    }
+                }
+                if let Some(card) = preview.cards.iter().find(|c| inside(c.card, x, y)) {
+                    action = Some((card.hwnd, false));
                 }
             });
             if let Some((target, close_target)) = action {
                 if target != 0 && IsWindow(HWND(target as *mut _)).as_bool() {
+                    let target = HWND(target as *mut _);
                     if close_target {
-                        let _ =
-                            PostMessageW(HWND(target as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
                     } else {
-                        let target = HWND(target as *mut _);
                         if IsIconic(target).as_bool() {
                             let _ = ShowWindow(target, SW_RESTORE);
                         }
@@ -372,6 +424,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 hide();
                 return LRESULT(0);
             }
+            // A click anywhere else just dismisses the preview.
+            hide();
+            return LRESULT(0);
         }
         WM_PAINT => {
             paint(hwnd);
@@ -383,6 +438,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+fn inside(rect: RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+/// Wake the owning dock so it re-evaluates the keep-alive union.
 fn notify_dock() {
     STATE.with(|state| {
         if let Some(preview) = state.borrow().as_ref() {
@@ -396,10 +456,6 @@ fn notify_dock() {
             }
         }
     });
-}
-
-fn inside(rect: RECT, x: i32, y: i32) -> bool {
-    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
 /// The icon a window shows in the taskbar: asked of the window first, then its
@@ -440,6 +496,17 @@ fn window_icon(hwnd: HWND) -> isize {
     }
 }
 
+fn fill(hdc: windows::Win32::Graphics::Gdi::HDC, rect: &RECT, color: u32) {
+    let brush = unsafe { CreateSolidBrush(COLORREF(color)) };
+    if brush.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = FillRect(hdc, rect, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -450,78 +517,62 @@ unsafe fn paint(hwnd: HWND) {
         };
         unsafe {
             let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00F2F2F2));
-            let mut title: Vec<u16> = preview.cards.first().map_or_else(
-                || "Window Preview".encode_utf16().collect(),
-                |c| c.title.encode_utf16().collect(),
-            );
-            let mut title_rect = RECT {
-                left: preview.margin,
-                top: 0,
-                right: preview.close.left - 4,
-                bottom: preview.header,
-            };
-            let _ = DrawTextW(
-                hdc,
-                &mut title,
-                &mut title_rect,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            let mut close: Vec<u16> = "×".encode_utf16().collect();
-            let mut close_rect = preview.close;
-            let _ = DrawTextW(
-                hdc,
-                &mut close,
-                &mut close_rect,
-                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-            // Cards whose source cannot be thumbnailed are drawn here: a 16:9
-            // plate with the app icon, its title, and a close × in the corner.
-            for card in preview.cards.iter().filter(|c| c.fallback) {
-                let card_w = card.bounds.right - card.bounds.left;
-                let card_h = card.bounds.bottom - card.bounds.top;
-                let plate = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00262626));
-                if !plate.0.is_null() {
-                    let _ = FillRect(hdc, &card.bounds, plate);
-                    let _ = DeleteObject(HGDIOBJ(plate.0));
+            for (i, card) in preview.cards.iter().enumerate() {
+                let hovered = preview.hover == Some(i);
+                // Card background and its hover border, drawn under the
+                // thumbnail but outside the image inset so it stays visible.
+                let bg = if hovered { 0x002B2B2B } else { 0x001E1E1E };
+                fill(hdc, &card.card, bg);
+                if hovered {
+                    let accent = 0x00D4783C;
+                    let b = (2.0 * preview.scale).round().max(1.0) as i32;
+                    fill(hdc, &RECT { left: card.card.left, top: card.card.top, right: card.card.right, bottom: card.card.top + b }, accent);
+                    fill(hdc, &RECT { left: card.card.left, top: card.card.bottom - b, right: card.card.right, bottom: card.card.bottom }, accent);
+                    fill(hdc, &RECT { left: card.card.left, top: card.card.top, right: card.card.left + b, bottom: card.card.bottom }, accent);
+                    fill(hdc, &RECT { left: card.card.right - b, top: card.card.top, right: card.card.right, bottom: card.card.bottom }, accent);
                 }
-                if card.icon != 0 {
-                    let px = ((card_h.min(card_w) as f32 * 0.38).round() as i32).clamp(20, 64);
-                    let cx = card.bounds.left + card_w / 2;
-                    let cy = card.bounds.top + card_h / 2 - (card_h as f32 * 0.10) as i32;
-                    let _ = DrawIconEx(
-                        hdc,
-                        cx - px / 2,
-                        cy - px / 2,
-                        HICON(card.icon as *mut _),
-                        px,
-                        px,
-                        0,
-                        HBRUSH::default(),
-                        DI_NORMAL,
-                    );
+                if card.fallback {
+                    fill(hdc, &card.image, 0x00262626);
+                    if card.icon != 0 {
+                        let card_w = card.image.right - card.image.left;
+                        let card_h = card.image.bottom - card.image.top;
+                        let px = ((card_h.min(card_w) as f32 * 0.34).round() as i32).clamp(20, 72);
+                        let cx = card.image.left + card_w / 2;
+                        let cy = card.image.top + card_h / 2;
+                        let _ = DrawIconEx(
+                            hdc,
+                            cx - px / 2,
+                            cy - px / 2,
+                            HICON(card.icon as *mut _),
+                            px,
+                            px,
+                            0,
+                            HBRUSH::default(),
+                            DI_NORMAL,
+                        );
+                    }
                 }
+                // Each card carries its own window title, truncated.
                 let mut title: Vec<u16> = card.title.encode_utf16().collect();
                 let mut title_rect = RECT {
-                    left: card.bounds.left + 8,
-                    top: card.bounds.bottom - (card_h / 3).max(18),
-                    right: card.bounds.right - 8,
-                    bottom: card.bounds.bottom - 5,
+                    left: card.card.left + 8,
+                    top: card.image.bottom,
+                    right: card.card.right - 8,
+                    bottom: card.card.bottom,
                 };
+                let _ = SetTextColor(hdc, COLORREF(0x00ECECEC));
                 let _ = DrawTextW(
                     hdc,
                     &mut title,
                     &mut title_rect,
                     DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                let spot = ((16.0 * preview.scale).round() as i32).max(12);
+                // The card's own close button, top-right of the image.
+                let close_hot = preview.hover_close == Some(i);
+                fill(hdc, &card.close, if close_hot { 0x00602020 } else { 0x00373737 });
                 let mut mark: Vec<u16> = "×".encode_utf16().collect();
-                let mut mark_rect = RECT {
-                    left: card.bounds.right - spot - 8,
-                    top: card.bounds.top + 8,
-                    right: card.bounds.right - 8,
-                    bottom: card.bounds.top + 8 + spot,
-                };
+                let mut mark_rect = card.close;
+                let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
                 let _ = DrawTextW(
                     hdc,
                     &mut mark,

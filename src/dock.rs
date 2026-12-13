@@ -1959,58 +1959,33 @@ impl Dock {
         }
         let preview_over = crate::preview::contains_cursor();
         if crate::preview::is_open() {
-            let cursor_keep = {
-                let (mx, my) = self.cursor();
-                let owner_key = crate::preview::owner_key();
-                let dock_icon = owner_key.as_deref().and_then(|key| self.items.iter().find(|it| it.key == key)).map(|it| {
-                    let (d, wx, wy) = (self.dpi, self.win_x(), self.win_y() + self.slide());
-                    let top = plate_bottom - PAD - it.size;
-                    RECT {
-                        left: ((wx + it.x) * d).round() as i32,
-                        top: ((wy + top) * d).round() as i32,
-                        right: ((wx + it.x + it.size) * d).round() as i32,
-                        bottom: ((wy + top + it.size) * d).round() as i32,
-                    }
-                });
-                let icon_keep = dock_icon.is_some_and(|r| {
-                    (mx as i32) >= r.left
-                        && (mx as i32) < r.right
-                        && (my as i32) >= r.top
-                        && (my as i32) < r.bottom
-                });
-                let preview_keep = crate::preview::rect().is_some_and(|r| {
-                    (mx as i32) >= r.left
-                        && (mx as i32) < r.right
-                        && (my as i32) >= r.top
-                        && (my as i32) < r.bottom
-                });
-                let bridge_keep = if let (Some(icon), Some(preview)) = (dock_icon, crate::preview::rect()) {
-                    let left = icon.left.min(preview.left).saturating_sub(8);
-                    let right = icon.right.max(preview.right).saturating_add(8);
-                    let top = preview.top;
-                    let bottom = icon.bottom;
-                    (mx as i32) >= left
-                        && (mx as i32) < right
-                        && (my as i32) >= top
-                        && (my as i32) < bottom
-                } else { false };
-                icon_keep || preview_keep || bridge_keep
-            };
-            if cursor_keep || preview_over {
+            // Every coordinate here is a physical screen pixel: the icon rect is
+            // GetWindowRect(dock) plus the DIP icon offset times the DPI scale,
+            // and the preview rect comes straight from GetWindowRect. Comparing
+            // DIPs with physical pixels made the keep-alive dead at 125 %+.
+            let keep = self.preview_keep_rect(plate_bottom).is_some_and(cursor_inside);
+            if keep {
                 self.preview_leave = None;
                 if self.preview_timer {
                     unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
                     self.preview_timer = false;
                 }
+            } else if preview_over {
+                self.preview_leave = None;
             } else {
                 let left = self.preview_leave.get_or_insert(now);
                 let elapsed = left.elapsed();
-                if elapsed >= Duration::from_millis(260) {
-                    crate::preview::hide();
+                if elapsed >= Duration::from_millis(300) {
+                    // Re-check with a fresh cursor read right before hiding.
+                    let still_out = !self.preview_keep_rect(plate_bottom).is_some_and(cursor_inside)
+                        && !crate::preview::contains_cursor();
+                    if still_out {
+                        crate::preview::hide();
+                    }
                     self.preview_leave = None;
                     self.preview_timer = false;
                 } else if !self.preview_timer {
-                    let remaining = 260u32.saturating_sub(elapsed.as_millis() as u32).max(1);
+                    let remaining = 300u32.saturating_sub(elapsed.as_millis() as u32).max(1);
                     unsafe { SetTimer(self.hwnd, TIMER_PREVIEW, remaining, None); }
                     self.preview_timer = true;
                 }
@@ -2035,6 +2010,33 @@ impl Dock {
         if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
             self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
         }
+    }
+
+    /// The union of the owner icon's rect, the preview window and the corridor
+    /// between them, all in physical screen pixels, padded by 8 px a side. While
+    /// the cursor is inside it the preview stays up no matter what the dock's
+    /// own hover state says.
+    fn preview_keep_rect(&self, plate_bottom: f64) -> Option<RECT> {
+        let preview = crate::preview::window_rect()?;
+        let key = crate::preview::owner_key()?;
+        let item = self.items.iter().find(|it| it.key == key && !it.leaving)?;
+        let mut dock = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut dock).ok()? };
+        let d = self.dpi;
+        let top = plate_bottom - PAD - item.size;
+        let icon = RECT {
+            left: dock.left + (item.x * d).round() as i32,
+            top: dock.top + (top * d).round() as i32,
+            right: dock.left + ((item.x + item.size * item.wide) * d).round() as i32,
+            bottom: dock.top + ((top + item.size) * d).round() as i32,
+        };
+        let pad = (8.0 * d).round() as i32;
+        Some(RECT {
+            left: icon.left.min(preview.left) - pad,
+            top: icon.top.min(preview.top) - pad,
+            right: icon.right.max(preview.right) + pad,
+            bottom: icon.bottom.max(preview.bottom) + pad,
+        })
     }
 
     /// Rest on an app with two or more windows and they fan out above its icon (once per visit).
@@ -2856,6 +2858,17 @@ mod item_identity_tests {
         assert!(launcher_of(r"C:\\App\\Update.exe", r"C:\\App\\app-1.2.3\\App.exe"));
         assert!(!launcher_of(r"C:\\App\\Update.exe", r"C:\\Other\\App.exe"));
     }
+}
+
+/// True when the physical cursor is inside `rect` (also physical screen pixels).
+fn cursor_inside(rect: RECT) -> bool {
+    let mut p = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return false;
+        }
+    }
+    p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom
 }
 
 /// Post the wallpaper-changed broadcast to MacDock's other windows (not `me`).
