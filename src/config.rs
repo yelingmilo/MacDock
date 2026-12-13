@@ -4,6 +4,18 @@ use serde_json::{json, Map, Value};
 
 #[derive(Clone)]
 pub struct Config {
+    #[serde(default)]
+    pub wallpaper_enabled: bool,
+    #[serde(default)]
+    pub wallpaper_source: String,
+    #[serde(default)]
+    pub wallpaper_selected: Vec<String>,
+    #[serde(default)]
+    pub wallpaper_interval_mins: u32,
+    #[serde(default)]
+    pub wallpaper_shuffle: bool,
+    #[serde(default)]
+    pub wallpaper_force_override: bool,
     pub pinned: Vec<String>,
     pub icon_size: f64,
     pub magnify: f64,
@@ -265,6 +277,12 @@ impl Default for Config {
             language: "auto".into(),
             interface_font: "auto".into(),
             launchpad_style: "apps".into(),
+            wallpaper_enabled: false,
+            wallpaper_source: String::new(),
+            wallpaper_selected: Vec::new(),
+            wallpaper_interval_mins: 30,
+            wallpaper_shuffle: true,
+            wallpaper_force_override: false,
             extra: Map::new(),
         }
     }
@@ -327,6 +345,18 @@ impl Config {
         b("DockLiquidGlass", &mut c.live_glass);
         b("LiveGlass", &mut c.live_glass);
         b("LaunchBounce", &mut c.launch_bounce);
+        b("WallpaperEnabled", &mut c.wallpaper_enabled);
+        b("WallpaperShuffle", &mut c.wallpaper_shuffle);
+        b("WallpaperForceOverride", &mut c.wallpaper_force_override);
+        if let Some(s) = v.remove("WallpaperSource").and_then(|x| x.as_str().map(String::from)) {
+            c.wallpaper_source = s;
+        }
+        if let Some(n) = v.remove("WallpaperIntervalMins").and_then(|x| x.as_u64()) {
+            c.wallpaper_interval_mins = match n { 5 | 15 | 30 | 60 => n as u32, _ => 30 };
+        }
+        if let Some(Value::Array(a)) = v.remove("WallpaperSelected") {
+            c.wallpaper_selected = a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        }
         if let Some(s) = v.remove("Seasonal").and_then(|x| x.as_str().map(String::from)) {
             if ["auto", "on", "off"].contains(&s.as_str()) {
                 c.seasonal = s;
@@ -447,6 +477,12 @@ impl Config {
             "Language": self.language,
             "InterfaceFont": self.interface_font,
             "LaunchpadStyle": self.launchpad_style,
+            "WallpaperEnabled": self.wallpaper_enabled,
+            "WallpaperSource": self.wallpaper_source,
+            "WallpaperSelected": self.wallpaper_selected,
+            "WallpaperIntervalMins": self.wallpaper_interval_mins,
+            "WallpaperShuffle": self.wallpaper_shuffle,
+            "WallpaperForceOverride": self.wallpaper_force_override,
         });
         if let Value::Object(f) = fields {
             m.extend(f);

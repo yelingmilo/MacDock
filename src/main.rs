@@ -42,6 +42,7 @@ mod taskbar;
 mod tile;
 mod tray;
 mod update;
+mod wallpaper;
 mod widget_cfg;
 mod widget_data;
 mod widgets;
@@ -131,6 +132,7 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
 struct App {
     dock: Dock,
     secondary: Vec<Dock>,
+    wallpaper: wallpaper::Slideshow,
     genie: Option<genie::Genie>,
     bar: Option<menubar::MenuBar>,
     fly: Option<flyout::Flyout>,
@@ -373,6 +375,32 @@ impl App {
                 }
                 return true;
             }
+            Change::WallpaperSource(path) => {
+                self.dock.update_config(|c| c.wallpaper_source = path);
+            }
+            Change::WallpaperNext => {
+                let cfg = self.dock.config().clone();
+                self.wallpaper.next(&cfg);
+            }
+            Change::WallpaperSelectAll => {
+                self.dock.update_config(|c| c.wallpaper_selected.clear());
+            }
+            Change::WallpaperClear => {
+                let entries = wallpaper::list_entries(&self.dock.config().wallpaper_source);
+                self.dock.update_config(|c| c.wallpaper_selected = entries);
+            }
+            Change::WallpaperToggle(entry) => {
+                self.dock.update_config(|c| {
+                    if c.wallpaper_selected.is_empty() {
+                        let all = wallpaper::list_entries(&c.wallpaper_source);
+                        c.wallpaper_selected = all.into_iter().filter(|s| s != &entry).collect();
+                    } else if c.wallpaper_selected.iter().any(|s| s == &entry) {
+                        c.wallpaper_selected.retain(|s| s != &entry);
+                    } else {
+                        c.wallpaper_selected.push(entry.clone());
+                    }
+                });
+            }
             Change::Set(k, v, d) => {
                 done = d;
                 let mut changed = false;
@@ -495,6 +523,10 @@ impl App {
         match e {
             Ev::Dock(source, de) => {
                 let primary = source == self.dock.hwnd;
+                if primary && matches!(de, DockEv::WallpaperTick) {
+                    let cfg = self.dock.config().clone();
+                    self.wallpaper.tick(&cfg, self.fullscreen);
+                }
                 if !primary && matches!(de, DockEv::DisplayChanged) {
                     // A DPI change can be delivered only to the window on the affected monitor.
                     self.dock.handle(DockEv::DisplayChanged);
@@ -647,7 +679,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: None, started: [false; 4] };
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: None, wallpaper: wallpaper::Slideshow::new(), started: [false; 4] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -850,7 +882,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let want_widgets = cfg.desktop_widgets;
     let want_switcher = cfg.app_switcher;
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), wallpaper: wallpaper::Slideshow::new(), started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)

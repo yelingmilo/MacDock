@@ -64,6 +64,10 @@ pub enum Key {
     Snow,
     /// the menu bar goes solid while a maximized window is under it
     MenuBarSolid,
+    WallpaperEnabled,
+    WallpaperShuffle,
+    WallpaperForceOverride,
+    WallpaperInterval,
 }
 
 pub enum Change {
@@ -77,6 +81,12 @@ pub enum Change {
     Open,
     /// the Edit Widgets window, with this tile picked (usize::MAX: none)
     EditWidgets(usize),
+    WallpaperFolder,
+    WallpaperZip,
+    WallpaperNext,
+    WallpaperSelectAll,
+    WallpaperClear,
+    WallpaperToggle(String),
 }
 
 const STYLES: [&str; 2] = ["apps", "classic"];
@@ -84,7 +94,7 @@ const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
 const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 4] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor];
+const CHOICES: [Key; 5] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WallpaperInterval];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -175,6 +185,13 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.dock_tint_strength = s;
             return changed;
         }
+        Key::WallpaperInterval => {
+            const INTERVALS: [u32; 4] = [5, 15, 30, 60];
+            let interval = INTERVALS[(v.round() as usize).min(INTERVALS.len() - 1)];
+            let changed = c.wallpaper_interval_mins != interval;
+            c.wallpaper_interval_mins = interval;
+            return changed;
+        }
         Key::Snow => Some(&mut c.snow),
         Key::AutoHide => Some(&mut c.auto_hide),
         Key::Recents => Some(&mut c.show_recents),
@@ -200,6 +217,9 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::ReduceMotion => Some(&mut c.reduce_motion),
         Key::LiveGlass => Some(&mut c.live_glass),
         Key::LaunchBounce => Some(&mut c.launch_bounce),
+        Key::WallpaperEnabled => Some(&mut c.wallpaper_enabled),
+        Key::WallpaperShuffle => Some(&mut c.wallpaper_shuffle),
+        Key::WallpaperForceOverride => Some(&mut c.wallpaper_force_override),
     };
     match flag {
         Some(f) => {
@@ -263,6 +283,12 @@ const ID_ZOOM: u32 = 112;
 const ID_CHOICE: u32 = 200; // 200 + option index
 const ID_LANGUAGE: u32 = 113;
 const ID_FONT: u32 = 114;
+const ID_WALLPAPER_FOLDER: u32 = 130;
+const ID_WALLPAPER_ZIP: u32 = 131;
+const ID_WALLPAPER_ALL: u32 = 132;
+const ID_WALLPAPER_CLEAR: u32 = 133;
+const ID_WALLPAPER_NEXT: u32 = 134;
+const ID_WALLPAPER_ENTRY: u32 = 135;
 
 const W: f32 = 700.0;
 const COL_GAP: f32 = 22.0;
@@ -275,13 +301,14 @@ const INSET: f32 = 12.0;
 const TITLE_H: f32 = 22.0;
 
 /// The sidebar's pages: title, icon (Segoe Fluent glyph) and its tile colour.
-const PANES: [(&str, char, (u8, u8, u8)); 6] = [
+const PANES: [(&str, char, (u8, u8, u8)); 7] = [
     ("Dock", '\u{E75B}', (10, 132, 255)),
     ("Appearance", '\u{E790}', (191, 90, 242)),
     ("Menu Bar", '\u{E700}', (90, 96, 110)),
     ("Desktop", '\u{E7F4}', (48, 176, 199)),
     ("Animation", '\u{E945}', (255, 149, 0)),
     ("General", '\u{E713}', (142, 142, 147)),
+    ("Wallpaper", '\u{E91B}', (64, 156, 255)),
 ];
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 168.0;
@@ -357,6 +384,21 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 Row::Switch(Key::ReduceMotion, "Reduce motion"),
                 Row::Note("Reduce motion snaps the dock instead of animating it. Turn the Genie effect off to minimize with the Windows animation."),
             ]));
+        }
+        6 => {
+            v.push(("Wallpaper", vec![
+                Row::Switch(Key::WallpaperEnabled, "Enable wallpaper slideshow"),
+                Row::Choice(Key::WallpaperInterval, "Interval", &["5 min", "15 min", "30 min", "60 min"]),
+                Row::Switch(Key::WallpaperShuffle, "Shuffle images"),
+                Row::Switch(Key::WallpaperForceOverride, "Force override dynamic wallpaper"),
+            ]));
+            let live = crate::wallpaper::detect_live_wallpaper();
+            let status: &'static str = match live {
+                Some(_) if c.wallpaper_force_override => "Dynamic wallpaper software: force override enabled",
+                Some(_) => "Dynamic wallpaper software: automatically yielding control",
+                None => "No dynamic wallpaper software detected",
+            };
+            v.push(("Dynamic wallpaper", vec![Row::Note(&status)]));
         }
         _ => v.push(("", vec![Row::Dropdown(Key::Language)])),
     }
@@ -635,6 +677,10 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::ReduceMotion => b(c.reduce_motion),
         Key::LiveGlass => b(c.live_glass),
         Key::LaunchBounce => b(c.launch_bounce),
+        Key::WallpaperEnabled => b(c.wallpaper_enabled),
+        Key::WallpaperShuffle => b(c.wallpaper_shuffle),
+        Key::WallpaperForceOverride => b(c.wallpaper_force_override),
+        Key::WallpaperInterval => match c.wallpaper_interval_mins { 5 => 0.0, 15 => 1.0, 60 => 3.0, _ => 2.0 },
     }
 }
 
@@ -643,12 +689,13 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 39] = [
+const ALL: [Key; 43] = [
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::WinSpotlight, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::MenuBarSolid,
+    Key::WallpaperEnabled, Key::WallpaperShuffle, Key::WallpaperForceOverride, Key::WallpaperInterval,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -800,6 +847,38 @@ impl Content for Settings {
                 }
                 y += 40.0;
             }
+            6 => {
+                let source = if self.cfg.wallpaper_source.is_empty() {
+                    t("No wallpaper source selected").to_string()
+                } else {
+                    self.cfg.wallpaper_source.clone()
+                };
+                ui.text_wrap(x + 4.0, y, &source, 11.0, 400, white(0x99), pw - 8.0);
+                y += 34.0;
+                let bw2 = (pw - 20.0) / 3.0;
+                button(ui, ID_WALLPAPER_FOLDER, x, y, bw2, t("Choose Folder"), false);
+                button(ui, ID_WALLPAPER_ZIP, x + bw2 + 10.0, y, bw2, t("Choose ZIP"), false);
+                button(ui, ID_WALLPAPER_NEXT, x + 2.0 * (bw2 + 10.0), y, bw2, t("Next"), true);
+                y += 40.0;
+                let bw2 = (pw - 10.0) / 2.0;
+                button(ui, ID_WALLPAPER_ALL, x, y, bw2, t("Select All"), false);
+                button(ui, ID_WALLPAPER_CLEAR, x + bw2 + 10.0, y, bw2, t("Clear"), false);
+                y += 40.0;
+                let entries = crate::wallpaper::list_entries(&self.cfg.wallpaper_source);
+                for (i, entry) in entries.iter().take(8).enumerate() {
+                    let selected = self.cfg.wallpaper_selected.is_empty()
+                        || self.cfg.wallpaper_selected.iter().any(|s| s == entry);
+                    let row_y = y + i as f32 * 28.0;
+                    ui.hit(ID_WALLPAPER_ENTRY + i as u32, x, row_y, pw, 26.0);
+                    ui.fill(x + 4.0, row_y + 5.0, 16.0, 16.0, 4.0, white(if selected { 0x70 } else { 0x28 }));
+                    if selected {
+                        ui.glyph(x + 12.0, row_y + 13.0, '\u{E73E}', 9.0, white(0xFF));
+                    }
+                    let name = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
+                    ui.text_mid(x + 28.0, row_y + 13.0, name, 11.5, 400, white(0xD0), pw - 36.0);
+                }
+                y += (entries.iter().take(8).count() as f32 * 28.0).max(28.0);
+            }
             _ => {}
         }
         y.max(bottom)
@@ -818,6 +897,22 @@ impl Content for Settings {
     }
 
     fn click_at(&mut self, id: u32, fx: f32, owner: HWND, anchor: (i32, i32)) -> Cmd {
+        if id == ID_WALLPAPER_FOLDER {
+            if let Some(path) = crate::shell::pick_wallpaper_folder(owner) {
+                self.cfg.wallpaper_source = path.clone();
+                self.cfg.wallpaper_selected.clear();
+                push(Ev::Settings(Change::WallpaperSource(path)));
+            }
+            return Cmd::None;
+        }
+        if id == ID_WALLPAPER_ZIP {
+            if let Some(path) = crate::shell::pick_wallpaper_zip(owner) {
+                self.cfg.wallpaper_source = path.clone();
+                self.cfg.wallpaper_selected.clear();
+                push(Ev::Settings(Change::WallpaperSource(path)));
+            }
+            return Cmd::None;
+        }
         let (key, options): (Key, Vec<&str>) = match id {
             ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
             ID_FONT => (Key::InterfaceFont, (0..crate::gfx::interface_fonts().len()).map(font_name).collect()),
@@ -891,6 +986,15 @@ impl Content for Settings {
             ID_RESET => {
                 reset_animations(&mut self.cfg);
                 push(Ev::Settings(Change::ResetAnimations));
+            }
+            ID_WALLPAPER_ALL => push(Ev::Settings(Change::WallpaperSelectAll)),
+            ID_WALLPAPER_CLEAR => push(Ev::Settings(Change::WallpaperClear)),
+            ID_WALLPAPER_NEXT => push(Ev::Settings(Change::WallpaperNext)),
+            _ if (ID_WALLPAPER_ENTRY..ID_WALLPAPER_ENTRY + 8).contains(&id) => {
+                let i = (id - ID_WALLPAPER_ENTRY) as usize;
+                if let Some(entry) = crate::wallpaper::list_entries(&self.cfg.wallpaper_source).get(i).cloned() {
+                    push(Ev::Settings(Change::WallpaperToggle(entry)));
+                }
             }
             _ if (ID_CHOICE..ID_CHOICE + 10 * CHOICES.len() as u32).contains(&id) => {
                 let offset = id - ID_CHOICE;
