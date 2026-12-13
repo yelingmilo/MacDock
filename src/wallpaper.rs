@@ -9,8 +9,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::Config;
-use crate::shell;
-
 const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "bmp", "webp", "gif"];
 
 #[derive(Clone)]
@@ -94,7 +92,7 @@ impl Slideshow {
 
     fn apply_current(&mut self, cfg: &Config) {
         self.avoiding = detect_live_wallpaper();
-        if let Some(name) = self.avoiding {
+        if self.avoiding.is_some() {
             if !cfg.wallpaper_force_override {
                 return;
             }
@@ -280,7 +278,7 @@ fn materialize(cfg: &Config, entry: &str) -> Option<String> {
             let extracted = std::path::Path::new(&tmp).join(entry);
             std::fs::rename(&extracted, &output).ok().or_else(|| {
                 std::fs::copy(&extracted, &output).ok().map(|_| ())
-            }).ok()?;
+            })?;
             let _ = std::fs::remove_dir_all(&tmp);
             std::path::Path::new(&output).is_file().then_some(output)
         }
@@ -323,7 +321,7 @@ pub fn detect_live_wallpaper() -> Option<&'static str> {
         if let Some(name) = crate::shell::exe_name(pid) {
             *state = live_name(&name);
         }
-        BOOL(!state.is_some())
+        BOOL::from(state.is_none())
     }
 
     let mut found = None;

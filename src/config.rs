@@ -4,17 +4,11 @@ use serde_json::{json, Map, Value};
 
 #[derive(Clone)]
 pub struct Config {
-    #[serde(default)]
     pub wallpaper_enabled: bool,
-    #[serde(default)]
     pub wallpaper_source: String,
-    #[serde(default)]
     pub wallpaper_selected: Vec<String>,
-    #[serde(default)]
     pub wallpaper_interval_mins: u32,
-    #[serde(default)]
     pub wallpaper_shuffle: bool,
-    #[serde(default)]
     pub wallpaper_force_override: bool,
     pub pinned: Vec<String>,
     pub icon_size: f64,

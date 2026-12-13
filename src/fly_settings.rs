@@ -81,6 +81,7 @@ pub enum Change {
     Open,
     /// the Edit Widgets window, with this tile picked (usize::MAX: none)
     EditWidgets(usize),
+    WallpaperSource(String),
     WallpaperFolder,
     WallpaperZip,
     WallpaperNext,

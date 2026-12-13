@@ -699,10 +699,9 @@ pub fn pick_icon_file(owner: HWND) -> Option<String> {
 
 /// Native folder / ZIP pickers for wallpaper sources.
 pub fn pick_wallpaper_folder(owner: HWND) -> Option<String> {
-    use windows::core::w;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
-    use windows::Win32::UI::Shell::Common::FOS_PICKFOLDERS;
+    use windows::Win32::UI::Shell::FOS_PICKFOLDERS;
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         d.SetOptions(FOS_PICKFOLDERS).ok()?;
