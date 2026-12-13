@@ -45,6 +45,8 @@ const TIMER_SLIDESHOW: usize = 10;
 /// Christmas: a step of the brushed-off snow growing back
 const TIMER_SNOW: usize = 9;
 const TIMER_PREVIEW: usize = 11;
+/// one-shot: the glass cool-down is over, drop the capture sessions even if no frame runs
+const TIMER_GLASS_COLD: usize = 12;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
 const BACKDROP_FPS: f64 = 30.0;
 /// How close the pointer must get before the live glass is worth capturing at all; it keeps capturing while the
@@ -95,6 +97,8 @@ pub enum DockEv {
     FanPick(isize),
     WallpaperTick,
     PreviewCheck,
+    /// the pointer stayed away long enough: the glass captures can go
+    GlassCold,
 }
 
 /// What the dock wants done by the app around it.
@@ -155,6 +159,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             TIMER_PREVIEW => {
                 let _ = KillTimer(h, TIMER_PREVIEW);
                 ev(h, DockEv::PreviewCheck);
+            }
+            TIMER_GLASS_COLD => {
+                let _ = KillTimer(h, TIMER_GLASS_COLD);
+                ev(h, DockEv::GlassCold);
             }
             TIMER_BACKDROP_RECHECK => {
                 let _ = KillTimer(h, TIMER_BACKDROP_RECHECK);
@@ -413,6 +421,7 @@ pub struct Dock {
     bd_due: (bool, bool), // backdrop events waiting for the next allowed repaint: (frames, layout)
     bd_last: f64,
     bd_timer: bool,
+    glass_timer: bool, // the one-shot cool-down timer is armed
     wall_strip: Option<(windows::Win32::Foundation::RECT, usize, Pixmap)>, // the wallpaper under the plate, scaled once
     over: Option<Pixmap>, // icons, rim, labels: everything drawn over the glass
     glass_layer: Option<([u32; 6], Pixmap, i32, i32)>, // the finished glass, kept while the plate and what is behind stay put
@@ -500,6 +509,7 @@ impl Dock {
         Dock {
             hwnd, cfg, display, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
+            glass_timer: false,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
             plate_w: 0.0, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
@@ -544,6 +554,7 @@ impl Dock {
         crate::preview::hide_for(self.hwnd.0 as isize);
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_PREVIEW);
+            let _ = KillTimer(self.hwnd, TIMER_GLASS_COLD);
         }
         self.unreserve();
         unsafe {
@@ -1676,7 +1687,8 @@ impl Dock {
         if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
             return false;
         }
-        p.x >= r.left - GLASS_MARGIN && p.x <= r.right + GLASS_MARGIN && p.y >= r.top - GLASS_MARGIN && p.y <= r.bottom + GLASS_MARGIN
+        let margin = (GLASS_MARGIN as f64 * self.dpi).round() as i32;
+        p.x >= r.left - margin && p.x <= r.right + margin && p.y >= r.top - margin && p.y <= r.bottom + margin
     }
 
     /// Two cheap calls per frame, no capture: visiting the plate brings the live glass up, leaving it drops the
@@ -1688,6 +1700,10 @@ impl Dock {
         let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) else { return };
         if hidden {
             b.hover(false);
+            if self.glass_timer {
+                self.glass_timer = false;
+                unsafe { let _ = KillTimer(self.hwnd, TIMER_GLASS_COLD); }
+            }
             if !b.is_cleared() {
                 b.clear();
                 self.backdrop_gen += 1;
@@ -1696,6 +1712,16 @@ impl Dock {
         }
         let was = b.is_cold();
         b.hover(hot);
+        if hot || b.is_cold() || b.is_cleared() {
+            if self.glass_timer {
+                self.glass_timer = false;
+                unsafe { let _ = KillTimer(self.hwnd, TIMER_GLASS_COLD); }
+            }
+        } else if !self.glass_timer {
+            // the pointer just left: come back when the cool-down ends, even if not a single frame is drawn meanwhile
+            self.glass_timer = true;
+            unsafe { SetTimer(self.hwnd, TIMER_GLASS_COLD, 4200, None) };
+        }
         if b.is_cold() && !b.is_cleared() {
             b.clear();
             self.backdrop_gen += 1;
@@ -2289,7 +2315,7 @@ impl Dock {
                     if self.hidden {
                         b.clear();
                     } else {
-                        if region != b.region() || b.is_cleared() {
+                        if !b.is_cold() && (region != b.region() || b.is_cleared()) {
                             b.update(region);
                         }
                         b.draw(region, &mut comp);
@@ -2584,6 +2610,7 @@ impl Dock {
                 self.preview_timer = false;
                 self.wake();
             }
+            DockEv::GlassCold => self.glass_tick(),
             DockEv::Edge => {
                 if !self.hidden && ((self.hide > 0.0 && self.at_bottom_edge()) || (self.hide < 1.0 && !self.awake)) {
                     self.wake();
