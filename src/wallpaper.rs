@@ -1,4 +1,7 @@
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, LPARAM, BOOL};
@@ -26,7 +29,6 @@ pub struct Slideshow {
     last: Instant,
     seed: u64,
     source_signature: String,
-    pub avoiding: Option<&'static str>,
 }
 
 impl Slideshow {
@@ -37,7 +39,6 @@ impl Slideshow {
             last: Instant::now(),
             seed: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64,
             source_signature: String::new(),
-            avoiding: None,
         }
     }
 
@@ -51,6 +52,14 @@ impl Slideshow {
         } else {
             self.index = (self.index + 1) % self.entries.len();
         }
+        self.apply_current(cfg);
+        self.last = Instant::now();
+    }
+
+    /// Put the current picture on the desktop now: the switch was just turned on, the source changed
+    /// or Force override came on, so this shouldn't wait for the interval to come round.
+    pub fn show(&mut self, cfg: &Config) {
+        self.refresh_entries(cfg);
         self.apply_current(cfg);
         self.last = Instant::now();
     }
@@ -98,28 +107,163 @@ impl Slideshow {
     }
 
     fn apply_current(&mut self, cfg: &Config) {
-        self.avoiding = detect_live_wallpaper();
-        if self.avoiding.is_some() {
-            if !cfg.wallpaper_force_override {
-                return;
-            }
-        }
+        // the move itself happens on the wallpaper thread: the UI thread only hands over what to show
         let Some(entry) = self.entries.get(self.index).cloned() else {
             return;
         };
-        let Some(path) = materialize(cfg, &entry) else {
-            return;
+        // Force override is what lets MacDock take the desktop from a dynamic wallpaper app, which
+        // means telling that app to stop before the picture goes up
+        let control = cfg.wallpaper_force_override.then_some(ControlCmd::Stop);
+        queue_apply(&cfg.wallpaper_source, &entry, cfg.wallpaper_force_override, control);
+    }
+}
+
+// ---------------------------------------------------------------------------------- wallpaper thread
+
+/// A picture switch handed to the wallpaper thread. Unpacking a ZIP's deflated picture, reading a
+/// stored one and asking the shell for a new desktop background are all disk and shell work, so the
+/// UI thread only ever builds this struct and sends it.
+struct ApplyTask {
+    source: String,
+    entry: String,
+    force_override: bool,
+    /// `Some` when a dynamic wallpaper app has to be told to get out of the way first.
+    control_cmd: Option<ControlCmd>,
+}
+
+/// What MacDock can ask a running dynamic-wallpaper app to do. Sent through the same thread the
+/// wallpaper switches use, so the UI never waits on a process launch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlCmd {
+    Stop,
+    Play,
+}
+
+static APPLY_TX: OnceLock<Sender<ApplyTask>> = OnceLock::new();
+/// Whether the host was told to stop: a slideshow that switches every few minutes shouldn't launch
+/// it again for every picture.
+static HOST_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// The wallpaper thread, started the first time something has to be put on the desktop.
+fn apply_sender() -> &'static Sender<ApplyTask> {
+    APPLY_TX.get_or_init(|| {
+        let (tx, rx) = channel();
+        // if the thread cannot start, the tasks simply go nowhere and the desktop keeps its wallpaper
+        let _ = std::thread::Builder::new()
+            .name("macdock-wallpaper".into())
+            .spawn(move || apply_worker(rx));
+        tx
+    })
+}
+
+fn queue_apply(source: &str, entry: &str, force_override: bool, control_cmd: Option<ControlCmd>) {
+    let _ = apply_sender().send(ApplyTask {
+        source: source.to_string(),
+        entry: entry.to_string(),
+        force_override,
+        control_cmd,
+    });
+}
+
+/// Tell the dynamic wallpaper app covering the desktop to stop (MacDock's pictures take over) or to
+/// play again (the desktop goes back to it). Runs on the wallpaper thread.
+pub fn control_wallpaper_engine(cmd: ControlCmd) {
+    queue_apply("", "", false, Some(cmd));
+}
+
+fn apply_worker(rx: Receiver<ApplyTask>) {
+    // the picture a dynamic wallpaper app kept off the desktop, retried when that app quits
+    let mut retry: Option<ApplyTask> = None;
+    loop {
+        let task = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(task) => {
+                // a new request replaces the picture that was waiting for the host to quit
+                retry = None;
+                Some(task)
+            }
+            Err(RecvTimeoutError::Timeout) => retry.take(),
+            Err(RecvTimeoutError::Disconnected) => return,
         };
-        let mut wide = crate::shell::wide(&path);
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_SETDESKWALLPAPER,
-                0,
-                Some(wide.as_mut_ptr().cast()),
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-            );
+        let Some(mut task) = task else { continue };
+        // a burst of "next" clicks collapses into the newest request: the older ones never run
+        while let Ok(newer) = rx.try_recv() {
+            task = newer;
+        }
+        if let Outcome::Blocked = run_task(&task) {
+            retry = Some(task);
         }
     }
+}
+
+enum Outcome {
+    /// The picture is on the desktop.
+    Applied,
+    /// A dynamic wallpaper app covers the desktop and Force override is off.
+    Blocked,
+    /// Nothing to do: a missing picture, or a host that was only told to stop or play.
+    Skipped,
+}
+
+fn run_task(task: &ApplyTask) -> Outcome {
+    if let Some(cmd) = task.control_cmd {
+        control_host(cmd);
+        if task.entry.is_empty() {
+            return Outcome::Skipped;
+        }
+    } else if !task.force_override && HOST_STOPPED.load(Ordering::Relaxed) {
+        // Force override no longer applies while the host is still stopped: hand the desktop back
+        control_host(ControlCmd::Play);
+    }
+    if detect_live_wallpaper().is_some() && !task.force_override {
+        return Outcome::Blocked;
+    }
+    if task.source.is_empty() || task.entry.is_empty() {
+        return Outcome::Skipped;
+    }
+    let Some(path) = materialize(&task.source, &task.entry) else {
+        return Outcome::Skipped;
+    };
+    set_desktop_wallpaper(&path);
+    Outcome::Applied
+}
+
+fn set_desktop_wallpaper(path: &str) {
+    let mut wide = crate::shell::wide(path);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_mut_ptr().cast()),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        );
+    }
+}
+
+/// Wallpaper Engine takes `-control stop|play`; the other hosts are left alone because nothing about
+/// their command lines is known here.
+fn control_host(cmd: ControlCmd) {
+    let Some((name, pid)) = live_host() else {
+        HOST_STOPPED.store(false, Ordering::Relaxed);
+        return;
+    };
+    if name != "Wallpaper Engine" {
+        return;
+    }
+    let stopped = HOST_STOPPED.swap(cmd == ControlCmd::Stop, Ordering::Relaxed);
+    // stop once, and only hand the desktop back when it was taken
+    if (cmd == ControlCmd::Stop) == stopped {
+        return;
+    }
+    let Some(exe) = crate::shell::exe_name(pid) else {
+        return;
+    };
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    let arg = if cmd == ControlCmd::Stop { "stop" } else { "play" };
+    let _ = Command::new(exe)
+        .args(["-control", arg])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn();
 }
 
 pub fn list_entries(source: &str) -> Vec<String> {
@@ -185,12 +329,12 @@ pub fn apply_clear(cfg: &mut Config) {
 }
 
 /// Flip one picture. The first click while "all" is on records every other picture instead of
-/// emptying the list, so turning one off starts from "everything except this one".
-pub fn apply_toggle(cfg: &mut Config, entry: &str) {
+/// emptying the list, so turning one off starts from "everything except this one". The pictures come
+/// from the caller: Settings keeps them cached, and a click must not scan the folder or parse the
+/// ZIP a second time.
+pub fn apply_toggle_with(cfg: &mut Config, entry: &str, all: &[String]) {
     if !cfg.wallpaper_custom_selection {
-        let mut all = list_entries(&cfg.wallpaper_source);
-        all.retain(|s| s != entry);
-        cfg.wallpaper_selected = all;
+        cfg.wallpaper_selected = all.iter().filter(|s| s.as_str() != entry).cloned().collect();
         cfg.wallpaper_custom_selection = true;
         return;
     }
@@ -275,15 +419,15 @@ fn read_u32(data: &[u8], pos: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-fn materialize(cfg: &Config, entry: &str) -> Option<String> {
-    let source = std::path::Path::new(&cfg.wallpaper_source);
-    if source.is_dir() {
+fn materialize(source: &str, entry: &str) -> Option<String> {
+    let path = std::path::Path::new(source);
+    if path.is_dir() {
         return std::path::Path::new(entry).is_file().then(|| entry.to_string());
     }
-    if !source.is_file() || !cfg.wallpaper_source.to_ascii_lowercase().ends_with(".zip") {
+    if !path.is_file() || !source.to_ascii_lowercase().ends_with(".zip") {
         return None;
     }
-    let zip_entries = parse_zip_entries(&cfg.wallpaper_source)?;
+    let zip_entries = parse_zip_entries(source)?;
     let zip_entry = zip_entries.iter().find(|z| z.name == entry)?;
     let ext = entry.rsplit('.').next().unwrap_or("jpg").to_ascii_lowercase();
     let local = std::env::var("LOCALAPPDATA").ok()?;
@@ -292,7 +436,7 @@ fn materialize(cfg: &Config, entry: &str) -> Option<String> {
     let output = format!("{cache}\\current.{ext}");
     match zip_entry.method {
         0 => {
-            let data = std::fs::read(&cfg.wallpaper_source).ok()?;
+            let data = std::fs::read(source).ok()?;
             let local_offset = zip_entry.local_offset as usize;
             if data.get(local_offset..local_offset + 30)?.starts_with(&0x04034b50u32.to_le_bytes()) == false {
                 return None;
@@ -312,7 +456,7 @@ fn materialize(cfg: &Config, entry: &str) -> Option<String> {
             use std::os::windows::process::CommandExt;
             use windows::Win32::System::Threading::CREATE_NO_WINDOW;
             let status = Command::new("tar.exe")
-                .args(["-xf", &cfg.wallpaper_source, "-C", &tmp, entry])
+                .args(["-xf", source, "-C", &tmp, entry])
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .status()
                 .ok()?;
@@ -331,10 +475,33 @@ fn materialize(cfg: &Config, entry: &str) -> Option<String> {
 }
 
 pub fn detect_live_wallpaper() -> Option<&'static str> {
-    unsafe extern "system" fn collect_top(hwnd: HWND, found: LPARAM) -> BOOL {
-        let state = &mut *(found.0 as *mut Option<&'static str>);
+    live_host().map(|(name, _)| name)
+}
+
+/// The dynamic wallpaper app covering the desktop, with the process it runs in (so the wallpaper
+/// thread can ask that process to stop or play).
+fn live_host() -> Option<(&'static str, u32)> {
+    type State = Option<(&'static str, u32)>;
+
+    unsafe extern "system" fn collect_child(child: HWND, found: LPARAM) -> BOOL {
+        let state = &mut *(found.0 as *mut State);
         if state.is_some() {
-            return true.into();
+            return false.into();
+        }
+        let pid = crate::shell::window_pid(child);
+        if let Some(name) = crate::shell::exe_name(pid) {
+            if let Some(host) = live_name(&name) {
+                *state = Some((host, pid));
+            }
+        }
+        // keep enumerating until one host matches, then stop (true = continue, false = stop)
+        BOOL::from(state.is_none())
+    }
+
+    unsafe extern "system" fn collect_top(hwnd: HWND, found: LPARAM) -> BOOL {
+        let state = &mut *(found.0 as *mut State);
+        if state.is_some() {
+            return false.into();
         }
         let mut cls = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut cls) as usize;
@@ -343,35 +510,25 @@ pub fn detect_live_wallpaper() -> Option<&'static str> {
             return true.into();
         }
         if class == "Progman" || class == "WorkerW" {
-            unsafe extern "system" fn collect_child(child: HWND, found: LPARAM) -> BOOL {
-                let state = &mut *(found.0 as *mut Option<&'static str>);
-                if state.is_some() {
-                    return false.into();
-                }
-                let pid = crate::shell::window_pid(child);
-                if let Some(name) = crate::shell::exe_name(pid) {
-                    *state = live_name(&name);
-                }
-                // keep enumerating until one host matches, then stop (true = continue, false = stop)
-                BOOL::from(state.is_none())
-            }
-            let mut found_local = *state;
-            let _ = EnumChildWindows(hwnd, Some(collect_child), LPARAM(&mut found_local as *mut Option<&'static str> as isize));
-            if found_local.is_some() {
-                *state = found_local;
-                return true.into();
+            let mut inner: State = None;
+            let _ = EnumChildWindows(hwnd, Some(collect_child), LPARAM(&mut inner as *mut State as isize));
+            if inner.is_some() {
+                *state = inner;
+                return false.into();
             }
         }
         let pid = crate::shell::window_pid(hwnd);
         if let Some(name) = crate::shell::exe_name(pid) {
-            *state = live_name(&name);
+            if let Some(host) = live_name(&name) {
+                *state = Some((host, pid));
+            }
         }
         BOOL::from(state.is_none())
     }
 
-    let mut found = None;
+    let mut found: State = None;
     unsafe {
-        let _ = EnumWindows(Some(collect_top), LPARAM(&mut found as *mut Option<&'static str> as isize));
+        let _ = EnumWindows(Some(collect_top), LPARAM(&mut found as *mut State as isize));
     }
     found
 }
@@ -491,10 +648,14 @@ pub mod thumbs {
     }
 
     fn worker(rx: Receiver<Job>, tx: Sender<Msg>) {
+        use std::time::{Duration, Instant};
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let cache = cache_dir();
+        // the UI is asked to redraw at most once every 80 ms: a page of nine pictures decodes in a
+        // burst and posting one message per picture would flood the window with paints
+        let mut last_notice = Instant::now() - Duration::from_millis(80);
         while let Ok(job) = rx.recv() {
             let dir_source = Path::new(&job.source).is_dir();
             let zip = if dir_source { None } else { super::parse_zip_entries(&job.source) };
@@ -549,6 +710,11 @@ pub mod thumbs {
                 let _ = std::fs::remove_dir_all(dir);
             }
             if !job.items.is_empty() {
+                let wait = Duration::from_millis(80).saturating_sub(last_notice.elapsed());
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+                last_notice = Instant::now();
                 unsafe {
                     let _ = PostMessageW(windows::Win32::Foundation::HWND(job.hwnd as *mut std::ffi::c_void), crate::flyout::WM_FLY_DATA, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
                 }
@@ -592,14 +758,6 @@ pub mod thumbs {
         /// Workers post WM_FLY_DATA to this window.
         pub fn set_hwnd(&mut self, hwnd: isize) {
             self.hwnd = hwnd;
-        }
-
-        /// Drop every decoded picture: the settings window is closing.
-        pub fn clear(&mut self) {
-            self.mem.clear();
-            self.order.clear();
-            self.asked.clear();
-            self.pending.clear();
         }
 
         /// A decoded thumbnail, freshening its place in the cache.
@@ -794,7 +952,8 @@ mod selection_tests {
         assert!(is_entry_selected(&c, &full("b.png")));
 
         // one card off: the first click records every other picture
-        apply_toggle(&mut c, &full("b.png"));
+        let all = list_entries(&c.wallpaper_source);
+        apply_toggle_with(&mut c, &full("b.png"), &all);
         assert!(c.wallpaper_custom_selection);
         assert_eq!(c.wallpaper_selected.len(), 2);
         assert!(!is_entry_selected(&c, &full("b.png")));
@@ -802,7 +961,7 @@ mod selection_tests {
         assert_eq!(selected_entries(&c).len(), 2);
 
         // a second click on the same card puts it back, still as an explicit list
-        apply_toggle(&mut c, &full("b.png"));
+        apply_toggle_with(&mut c, &full("b.png"), &all);
         assert_eq!(c.wallpaper_selected.len(), 3);
         assert!(is_entry_selected(&c, &full("b.png")));
 

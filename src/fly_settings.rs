@@ -85,7 +85,9 @@ pub enum Change {
     WallpaperNext,
     WallpaperSelectAll,
     WallpaperClear,
-    WallpaperToggle(String),
+    /// one card flipped, with the pictures as Settings has them cached so the handler doesn't
+    /// have to list the folder or read the ZIP again
+    WallpaperToggle(String, Vec<String>),
 }
 
 const STYLES: [&str; 2] = ["apps", "classic"];
@@ -322,7 +324,7 @@ const SIDE_W: f32 = 168.0;
 const PANE_H: f32 = 520.0;
 
 /// A page's groups: (title, rows); rows that do nothing in the current setup are left out.
-fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
+fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'static str, Vec<Row>)> {
     let mut v: Vec<(&'static str, Vec<Row>)> = Vec::new();
     match p {
         0 => {
@@ -398,11 +400,26 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 Row::Switch(Key::WallpaperShuffle, "Shuffle (off: list order)"),
                 Row::Switch(Key::WallpaperForceOverride, "Force override dynamic wallpaper"),
             ]));
-            let live = crate::wallpaper::detect_live_wallpaper();
-            let status: &'static str = match live {
-                Some(_) if c.wallpaper_force_override => "Dynamic wallpaper software: force override enabled",
-                Some(_) => "Dynamic wallpaper software: automatically yielding control",
-                None => "No dynamic wallpaper software detected",
+            let status: &'static str = match (live, c.wallpaper_force_override) {
+                (None, _) => "No dynamic wallpaper software detected: MacDock's pictures go straight onto the desktop.",
+                (Some("Wallpaper Engine"), true) => {
+                    "Wallpaper Engine is running. Force override keeps the Windows wallpaper on MacDock's pictures, but Wallpaper Engine still draws over it: close it or pause its wallpaper to see them."
+                }
+                (Some("Wallpaper Engine"), false) => {
+                    "Wallpaper Engine is running, so MacDock leaves the wallpaper alone. Close it or pause its wallpaper, or turn on Force override, to use MacDock's pictures."
+                }
+                (Some("Lively Wallpaper"), true) => {
+                    "Lively Wallpaper is running. Force override keeps the Windows wallpaper on MacDock's pictures, but Lively still draws over it: close it or pause its wallpaper to see them."
+                }
+                (Some("Lively Wallpaper"), false) => {
+                    "Lively Wallpaper is running, so MacDock leaves the wallpaper alone. Close it or pause its wallpaper, or turn on Force override, to use MacDock's pictures."
+                }
+                (Some(_), true) => {
+                    "Another app is running a dynamic wallpaper. Force override keeps the Windows wallpaper on MacDock's pictures, but that app still draws over it: close it to see them."
+                }
+                (Some(_), false) => {
+                    "Another app is running a dynamic wallpaper, so MacDock leaves the wallpaper alone. Close it, or turn on Force override, to use MacDock's pictures."
+                }
             };
             v.push(("Dynamic wallpaper", vec![Row::Note(&status)]));
         }
@@ -441,6 +458,13 @@ pub struct Settings {
     wallpaper_page: usize,
     /// the part of the panel on screen (top, height in DIPs), so only the cards in it are decoded
     view: (f32, f32),
+    /// the pictures in the source, listed once per source change: a folder can hold thousands of
+    /// files and a ZIP has to be read whole to be listed, so neither walk may happen per frame
+    cached_wp_source: String,
+    cached_wp_entries: Vec<String>,
+    /// the dynamic wallpaper app in the way, looked for at most every few seconds
+    cached_live_wp: Option<&'static str>,
+    live_wp_checked_at: Option<std::time::Instant>,
 }
 
 impl Settings {
@@ -452,7 +476,55 @@ impl Settings {
             pane: 0,
             wallpaper_page: 0,
             view: (0.0, 900.0),
+            cached_wp_source: String::new(),
+            cached_wp_entries: Vec::new(),
+            cached_live_wp: None,
+            live_wp_checked_at: None,
         }
+    }
+
+    /// List the pictures only when the source changed, then read them from memory.
+    fn refresh_wp_entries(&mut self) {
+        if self.cached_wp_source != self.cfg.wallpaper_source {
+            self.cached_wp_source = self.cfg.wallpaper_source.clone();
+            self.cached_wp_entries = crate::wallpaper::list_entries(&self.cfg.wallpaper_source);
+        }
+    }
+
+    /// The dynamic wallpaper app covering the desktop, refreshed at most once every five seconds:
+    /// finding out takes a window enumeration and a process lookup, which a redraw should not pay
+    /// for every frame.
+    fn live_wallpaper(&mut self) -> Option<&'static str> {
+        let stale = self
+            .live_wp_checked_at
+            .map_or(true, |at| at.elapsed() >= std::time::Duration::from_secs(5));
+        if stale {
+            self.cached_live_wp = crate::wallpaper::detect_live_wallpaper();
+            self.live_wp_checked_at = Some(std::time::Instant::now());
+        }
+        self.cached_live_wp
+    }
+
+    /// The nine cards of the page on screen and the counts in the header, copied out so the rest of
+    /// the panel can be drawn without holding on to the cache.
+    fn wallpaper_page_view(&mut self) -> (Vec<String>, usize, usize, usize) {
+        self.refresh_wp_entries();
+        let total = self.cached_wp_entries.len();
+        let selected = if self.cfg.wallpaper_custom_selection {
+            let picked: std::collections::HashSet<&str> =
+                self.cfg.wallpaper_selected.iter().map(String::as_str).collect();
+            self.cached_wp_entries.iter().filter(|e| picked.contains(e.as_str())).count()
+        } else {
+            total
+        };
+        if total == 0 {
+            return (Vec::new(), 0, 1, 0);
+        }
+        let pages = total.div_ceil(WALLPAPER_PAGE_SIZE).max(1);
+        self.wallpaper_page = self.wallpaper_page.min(pages - 1);
+        let first = self.wallpaper_page * WALLPAPER_PAGE_SIZE;
+        let end = (first + WALLPAPER_PAGE_SIZE).min(total);
+        (self.cached_wp_entries[first..end].to_vec(), total, pages, selected)
     }
 
     /// The restart-only settings this process is actually running with.
@@ -491,7 +563,7 @@ impl Settings {
         let mut every = Config::default();
         (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
         (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
-        (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
+        (0..PANES.len()).flat_map(|p| pane_groups(p, &every, None)).flat_map(|(_, rows)| rows).find_map(|r| match r {
             Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
             _ => None,
         })
@@ -855,7 +927,9 @@ impl Content for Settings {
         let pw = cw - x;
         ui.text(x + 4.0, top - 4.0, t(PANES[self.pane].0), 20.0, 700, white(0xF2), 0.0);
         let mut y = top + 34.0;
-        for (title, rows) in pane_groups(self.pane, &self.cfg.clone()) {
+        // the dynamic wallpaper app is looked for here, once per redraw at most every five seconds
+        let live = self.live_wallpaper();
+        for (title, rows) in pane_groups(self.pane, &self.cfg.clone(), live) {
             y = self.group(ui, x, y, pw, title, &rows) + 16.0;
         }
         let bw = (pw - 10.0) / 2.0;
@@ -907,37 +981,24 @@ impl Content for Settings {
                 button(ui, ID_WALLPAPER_ALL, x, y, bw2, t("Select All"), false);
                 button(ui, ID_WALLPAPER_CLEAR, x + bw2 + 10.0, y, bw2, t("Clear"), false);
                 y += 40.0;
-                let entries = crate::wallpaper::list_entries(&self.cfg.wallpaper_source);
-                let total = entries.len();
+                // the pictures come from the cache: listing a folder or reading a ZIP per frame is
+                // what made the panel stall while the mouse moved
+                let (page, total, pages, selected_count) = self.wallpaper_page_view();
                 if total > 0 {
                     // "12 of 240 selected" — the slider counts what the slideshow will actually use
-                    let selected_count = if self.cfg.wallpaper_custom_selection {
-                        // one hash pass, not one linear scan per picture: a folder of two thousand
-                        // cards is still drawn every time the mouse moves
-                        let picked: std::collections::HashSet<&str> =
-                            self.cfg.wallpaper_selected.iter().map(String::as_str).collect();
-                        entries.iter().filter(|e| picked.contains(e.as_str())).count()
-                    } else {
-                        total
-                    };
                     let count = crate::i18n::fmt!("{} of {} selected", "已选 {} / {} 张", selected_count, total);
                     ui.text_mid(x + 4.0, y + 6.0, &count, 11.5, 400, white(0x99), pw - 8.0);
                     y += 22.0;
                 }
-                if entries.is_empty() {
+                if total == 0 {
                     y += ui.text_wrap(x + 4.0, y, t("Choose a folder or a ZIP to see the pictures in it."), 11.5, 400, white(0x80), pw - 8.0) + 6.0;
                 } else {
                     // 3 × 3 screen-shaped cards per page
-                    let pages = total.div_ceil(WALLPAPER_PAGE_SIZE).max(1);
-                    self.wallpaper_page = self.wallpaper_page.min(pages - 1);
-                    let first = self.wallpaper_page * WALLPAPER_PAGE_SIZE;
                     let gap = 8.0;
                     let card_w = (pw - 16.0) / 3.0;
                     let img_h = (card_w - 8.0) * 9.0 / 16.0;
                     let card_h = 98.0;
                     let (vt, vh) = self.view;
-                    let end = (first + WALLPAPER_PAGE_SIZE).min(entries.len());
-                    let page = &entries[first.min(end)..end];
                     for (slot, entry) in page.iter().enumerate() {
                         let cx = x + (slot % 3) as f32 * (card_w + gap);
                         let cy = y + (slot / 3) as f32 * (card_h + gap);
@@ -1105,9 +1166,12 @@ impl Content for Settings {
             _ if (ID_WALLPAPER_ENTRY..ID_WALLPAPER_ENTRY + WALLPAPER_PAGE_SIZE as u32).contains(&id) => {
                 // the nine cards on this page, in the same order the grid drew them
                 let idx = self.wallpaper_page * WALLPAPER_PAGE_SIZE + (id - ID_WALLPAPER_ENTRY) as usize;
-                if let Some(entry) = crate::wallpaper::list_entries(&self.cfg.wallpaper_source).get(idx).cloned() {
-                    crate::wallpaper::apply_toggle(&mut self.cfg, &entry);
-                    push(Ev::Settings(Change::WallpaperToggle(entry)));
+                // the list is the one the grid drew: a click must not scan the folder again
+                self.refresh_wp_entries();
+                if let Some(entry) = self.cached_wp_entries.get(idx).cloned() {
+                    let all = self.cached_wp_entries.clone();
+                    crate::wallpaper::apply_toggle_with(&mut self.cfg, &entry, &all);
+                    push(Ev::Settings(Change::WallpaperToggle(entry, all)));
                 }
             }
             _ if (ID_CHOICE..ID_CHOICE + 10 * CHOICES.len() as u32).contains(&id) => {

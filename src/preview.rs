@@ -416,7 +416,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
                     } else {
                         if IsIconic(target).as_bool() {
-                            let _ = ShowWindow(target, SW_RESTORE);
+                            // ShowWindowAsync: a plain ShowWindow waits until the app answers, and a
+                            // busy app would take MacDock's UI thread with it
+                            let _ = ShowWindowAsync(target, SW_RESTORE);
                         }
                         let _ = SetForegroundWindow(target);
                     }

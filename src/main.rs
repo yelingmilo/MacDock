@@ -482,6 +482,8 @@ impl App {
                     c.wallpaper_source = path;
                     wallpaper::apply_select_all(c);
                 });
+                let cfg = self.dock.config().clone();
+                self.wallpaper.show(&cfg);
             }
             Change::WallpaperNext => {
                 let cfg = self.dock.config().clone();
@@ -493,8 +495,9 @@ impl App {
             Change::WallpaperClear => {
                 self.dock.update_config(wallpaper::apply_clear);
             }
-            Change::WallpaperToggle(entry) => {
-                self.dock.update_config(|c| wallpaper::apply_toggle(c, &entry));
+            Change::WallpaperToggle(entry, all) => {
+                // the pictures come along from the panel's cache, so this never lists the source
+                self.dock.update_config(|c| wallpaper::apply_toggle_with(c, &entry, &all));
             }
             Change::Set(k, v, d) => {
                 done = d;
@@ -556,6 +559,16 @@ impl App {
                         }
                     }
                     _ => {}
+                }
+                // turning the slideshow on, changing how often it moves or letting it override a
+                // dynamic wallpaper should put a picture up at once instead of after the first interval
+                if matches!(k, Key::WallpaperEnabled | Key::WallpaperInterval | Key::WallpaperForceOverride)
+                    && c.wallpaper_enabled
+                {
+                    self.wallpaper.show(&c);
+                } else if k == Key::WallpaperEnabled || k == Key::WallpaperForceOverride {
+                    // handing the desktop back: an app that Force override stopped may paint again
+                    wallpaper::control_wallpaper_engine(wallpaper::ControlCmd::Play);
                 }
             }
         }
