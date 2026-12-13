@@ -905,6 +905,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let want_widgets = cfg.desktop_widgets;
     let want_switcher = cfg.app_switcher;
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
+    // read before `cfg` moves into the dock: the TaskbarCreated handler below still needs it
+    let hide_taskbar = cfg.hide_taskbar;
     let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), wallpaper: wallpaper::Slideshow::new(), started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
@@ -956,7 +958,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 if msg.message == WM_HOTKEY {
                     push(Ev::Spotlight);
                 }
-                if taskbar_created != 0 && msg.message == taskbar_created && cfg.hide_taskbar {
+                if taskbar_created != 0 && msg.message == taskbar_created && hide_taskbar {
                     taskbar::keep_hidden();
                     tray::broadcast();
                 }
@@ -971,7 +973,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 if msg.message == WM_HOTKEY {
                     push(Ev::Spotlight);
                 }
-                if taskbar_created != 0 && msg.message == taskbar_created && cfg.hide_taskbar {
+                if taskbar_created != 0 && msg.message == taskbar_created && hide_taskbar {
                     taskbar::keep_hidden();
                     tray::broadcast();
                 }

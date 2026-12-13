@@ -44,7 +44,7 @@ const TIMER_WALLPAPER_SETTLE: usize = 8;
 const TIMER_SLIDESHOW: usize = 10;
 /// Christmas: a step of the brushed-off snow growing back
 const TIMER_SNOW: usize = 9;
-const TIMER_PREVIEW: usize = 10;
+const TIMER_PREVIEW: usize = 11;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
 const BACKDROP_FPS: f64 = 30.0;
 const ABN_POSCHANGED: usize = 1;
