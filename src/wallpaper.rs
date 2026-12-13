@@ -345,3 +345,323 @@ fn live_name(exe: &str) -> Option<&'static str> {
         None
     }
 }
+
+// ---------------------------------------------------------------------------------- thumbnails
+
+/// The 160×90 pictures the wallpaper grid shows: one worker thread decodes only the entries the grid can see,
+/// the cells keep the last 48 (2.6 MB), and everything is dropped when the Settings window closes. A ZIP's
+/// stored entries are decoded straight from the archive's memory; deflated ones are unpacked a visible page at
+/// a time and their shrunk pictures kept in `%LOCALAPPDATA%\MacDock\wallpaper_cache\thumbs\`, so flipping back
+/// through a pack never unpacks the same picture twice.
+pub mod thumbs {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::hash::{Hash, Hasher};
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    use tiny_skia::{IntSize, Pixmap};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    /// Thumbnail size: 16:9, the shape of a screen (160 × 90 × 4 B = 56 KB each).
+    pub const W: u32 = 160;
+    pub const H: u32 = 90;
+    /// Thumbnails kept decoded at once: 48 × 56 KB = 2.6 MB.
+    const CAP: usize = 48;
+
+    /// A wallpaper entry's thumbnail key: changing the source folder invalidates every picture in it.
+    pub fn key(source: &str, entry: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut h);
+        entry.hash(&mut h);
+        h.finish()
+    }
+
+    struct Job {
+        hwnd: isize,
+        source: String,
+        items: Vec<(u64, String)>,
+    }
+
+    enum Msg {
+        Thumb { key: u64, px: Vec<u8> },
+        BatchDone,
+    }
+
+    fn cache_dir() -> Option<PathBuf> {
+        let mut dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        dir.push("MacDock");
+        dir.push("wallpaper_cache");
+        dir.push("thumbs");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }
+
+    fn thumb_file(dir: &Path, key: u64) -> PathBuf {
+        dir.join(format!("{key:016x}.rgba"))
+    }
+
+    fn read_thumb(dir: &Path, key: u64) -> Option<Pixmap> {
+        let raw = std::fs::read(thumb_file(dir, key)).ok()?;
+        let w = u32::from_le_bytes(raw.get(0..4)?.try_into().ok()?);
+        let h = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
+        if w != W || h != H {
+            return None;
+        }
+        Pixmap::from_vec(raw[8..].to_vec(), IntSize::from_wh(w, h)?)
+    }
+
+    fn write_thumb(dir: &Path, key: u64, pm: &Pixmap) {
+        let mut raw = Vec::with_capacity(8 + pm.data().len());
+        raw.extend_from_slice(&W.to_le_bytes());
+        raw.extend_from_slice(&H.to_le_bytes());
+        raw.extend_from_slice(pm.data());
+        let _ = std::fs::write(thumb_file(dir, key), raw);
+    }
+
+    /// The bytes of a stored (uncompressed) ZIP entry, read out of the archive in memory.
+    fn stored_bytes<'a>(data: &'a [u8], entry: &super::ZipEntry) -> Option<&'a [u8]> {
+        let local = entry.local_offset as usize;
+        if !data.get(local..local + 30)?.starts_with(&0x04034b50u32.to_le_bytes()) {
+            return None;
+        }
+        let name_len = super::read_u16(data, local + 26)? as usize;
+        let extra_len = super::read_u16(data, local + 28)? as usize;
+        let start = local.checked_add(30)?.checked_add(name_len)?.checked_add(extra_len)?;
+        let end = start.checked_add(entry.compressed_size as usize)?;
+        data.get(start..end)
+    }
+
+    fn unpack(zip: &str, entries: &[String]) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("macdock-thumbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut args: Vec<String> = vec!["-xf".to_string(), zip.to_string(), "-C".to_string(), dir.to_string_lossy().into_owned()];
+        args.extend(entries.iter().cloned());
+        let ok = super::Command::new("tar.exe").args(&args).creation_flags(CREATE_NO_WINDOW.0).status().ok()?.success();
+        if ok { Some(dir) } else { let _ = std::fs::remove_dir_all(&dir); None }
+    }
+
+    fn worker(rx: Receiver<Job>, tx: Sender<Msg>) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let cache = cache_dir();
+        while let Ok(job) = rx.recv() {
+            let dir_source = Path::new(&job.source).is_dir();
+            let zip = if dir_source { None } else { super::parse_zip_entries(&job.source) };
+            let data = zip.is_some().then(|| std::fs::read(&job.source).ok()).flatten();
+            // one tar call for the deflated pictures of this batch that have no shrunk copy yet
+            let mut unpacked = None;
+            if let (Some(entries), Some(cache)) = (zip.as_ref(), cache.as_ref()) {
+                let missing: Vec<String> = job
+                    .items
+                    .iter()
+                    .filter(|(key, name)| {
+                        entries.iter().any(|e| &e.name == name && e.method != 0) && read_thumb(cache, *key).is_none()
+                    })
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                if !missing.is_empty() {
+                    unpacked = unpack(&job.source, &missing);
+                }
+            }
+            for (key, name) in &job.items {
+                let pm = if dir_source {
+                    crate::gfx::image_file_sized(name, W, H)
+                } else if let Some(entry) = zip.as_ref().and_then(|z| z.iter().find(|z| &z.name == name)) {
+                    if entry.method == 0 {
+                        data.as_deref().and_then(|d| stored_bytes(d, entry)).and_then(|b| crate::gfx::image_bytes_sized(b, W, H))
+                    } else {
+                        let cached = cache.as_ref().and_then(|c| read_thumb(c, *key));
+                        match cached {
+                            Some(pm) => Some(pm),
+                            None => unpacked
+                                .as_ref()
+                                .and_then(|dir| dir.join(name).to_str().map(str::to_string))
+                                .and_then(|path| crate::gfx::image_file_sized(&path, W, H))
+                                .map(|pm| {
+                                    if let Some(cache) = cache.as_ref() {
+                                        write_thumb(cache, *key, &pm);
+                                    }
+                                    pm
+                                }),
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(pm) = pm {
+                    if tx.send(Msg::Thumb { key: *key, px: pm.data().to_vec() }).is_err() {
+                        return;
+                    }
+                }
+            }
+            if let Some(dir) = unpacked {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            if !job.items.is_empty() {
+                unsafe {
+                    let _ = PostMessageW(windows::Win32::Foundation::HWND(job.hwnd as *mut std::ffi::c_void), crate::flyout::WM_FLY_DATA, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                }
+            }
+            let _ = tx.send(Msg::BatchDone);
+        }
+    }
+
+    /// The grid's thumbnails: decoded pictures (least recently shown first to go) and the queue of what to
+    /// decode next. One worker thread; dropping the cache ends it.
+    pub struct Cache {
+        hwnd: isize,
+        tx: Sender<Job>,
+        rx: Receiver<Msg>,
+        mem: HashMap<u64, Rc<Pixmap>>,
+        order: VecDeque<u64>,
+        asked: HashSet<u64>,
+        pending: Vec<(u64, String)>,
+        pending_source: String,
+        busy: bool,
+    }
+
+    impl Cache {
+        pub fn new() -> Cache {
+            let (tx, jobs) = channel();
+            let (done, rx) = channel();
+            std::thread::spawn(move || worker(jobs, done));
+            Cache {
+                hwnd: 0,
+                tx,
+                rx,
+                mem: HashMap::new(),
+                order: VecDeque::new(),
+                asked: HashSet::new(),
+                pending: Vec::new(),
+                pending_source: String::new(),
+                busy: false,
+            }
+        }
+
+        /// Workers post WM_FLY_DATA to this window.
+        pub fn set_hwnd(&mut self, hwnd: isize) {
+            self.hwnd = hwnd;
+        }
+
+        /// Drop every decoded picture: the settings window is closing.
+        pub fn clear(&mut self) {
+            self.mem.clear();
+            self.order.clear();
+            self.asked.clear();
+            self.pending.clear();
+        }
+
+        /// A decoded thumbnail, freshening its place in the cache.
+        pub fn get(&mut self, key: u64) -> Option<Rc<Pixmap>> {
+            let pm = self.mem.get(&key)?.clone();
+            if let Some(i) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(i);
+            }
+            self.order.push_back(key);
+            Some(pm)
+        }
+
+        /// Ask for the thumbnails of `items` (the cards the grid can see) that are not decoded yet.
+        pub fn want(&mut self, source: &str, items: &[(u64, String)]) {
+            let mut fresh = Vec::new();
+            for (key, name) in items {
+                if self.mem.contains_key(key) || self.asked.contains(key) {
+                    continue;
+                }
+                fresh.push((*key, name.clone()));
+            }
+            if fresh.is_empty() {
+                return;
+            }
+            if self.busy {
+                // a batch of pictures is on its way: ask for these next, for the same folder
+                if self.pending_source != source {
+                    self.pending.clear();
+                }
+                self.pending_source = source.to_string();
+                self.pending.extend(fresh);
+                return;
+            }
+            self.send(source, fresh);
+        }
+
+        fn send(&mut self, source: &str, items: Vec<(u64, String)>) {
+            for (key, _) in &items {
+                self.asked.insert(*key);
+            }
+            let job = Job { hwnd: self.hwnd, source: source.to_string(), items };
+            if self.tx.send(job).is_ok() {
+                self.busy = true;
+            }
+        }
+
+        /// Pick up whatever the worker finished; the dock repaints when this is true.
+    pub fn poll(&mut self) -> bool {
+            let mut got = false;
+            while let Ok(msg) = self.rx.try_recv() {
+                match msg {
+                    Msg::Thumb { key, px } => {
+                        let Some(size) = tiny_skia::IntSize::from_wh(W, H) else { continue };
+                        let Some(pm) = tiny_skia::Pixmap::from_vec(px, size) else { continue };
+                        self.mem.insert(key, Rc::new(pm));
+                        self.order.push_back(key);
+                        while self.order.len() > CAP {
+                            if let Some(old) = self.order.pop_front() {
+                                self.mem.remove(&old);
+                                self.asked.remove(&old);
+                            }
+                        }
+                        got = true;
+                    }
+                    Msg::BatchDone => {
+                        self.busy = false;
+                        if !self.pending.is_empty() {
+                            let source = std::mem::take(&mut self.pending_source);
+                            let items = std::mem::take(&mut self.pending);
+                            self.send(&source, items);
+                        }
+                    }
+                }
+            }
+            got
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A thumbnail is exactly screen-shaped whatever shape the picture is, from a file and from memory.
+        #[test]
+        fn thumbnails_are_screen_shaped() {
+            let (w, h) = (320u32, 200u32);
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for (i, p) in px.chunks_mut(4).enumerate() {
+                p.copy_from_slice(&[(i % 251) as u8, ((i * 7) % 251) as u8, ((i * 13) % 251) as u8, 255]);
+            }
+            let path = format!(r"{}\target\thumbs_test.png", env!("CARGO_MANIFEST_DIR"));
+            assert!(crate::gfx::save_png(&path, w, h, &px));
+            let file = crate::gfx::image_file_sized(&path, W, H).expect("decode a file");
+            let bytes = std::fs::read(&path).expect("read back");
+            let mem = crate::gfx::image_bytes_sized(&bytes, W, H).expect("decode memory");
+            let _ = std::fs::remove_file(&path);
+            assert_eq!((file.width(), file.height()), (W, H));
+            assert_eq!((mem.width(), mem.height()), (W, H));
+            assert_eq!(file.data(), mem.data());
+        }
+
+        /// The key follows the source: the same name in another folder is another picture.
+        #[test]
+        fn keys_differ_by_source() {
+            assert_eq!(key(r"C:\a", "x.png"), key(r"C:\a", "x.png"));
+            assert_ne!(key(r"C:\a", "x.png"), key(r"C:\b", "x.png"));
+            assert_ne!(key(r"C:\a", "x.png"), key(r"C:\a", "y.png"));
+        }
+    }
+}

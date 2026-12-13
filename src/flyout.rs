@@ -552,6 +552,9 @@ pub trait Content {
     fn tick(&mut self) {}
     /// A worker posted WM_FLY_DATA: pick up its results.
     fn data(&mut self) {}
+    /// The part of the content the panel shows (`top` and `height` in DIPs from the content origin): content
+    /// that decodes pictures as it draws loads only what can be seen.
+    fn visible(&mut self, _top: f32, _height: f32) {}
     /// Screen rects of spots, for apps that anchor their popups to a tray icon.
     fn placed(&mut self, _spots: &[Spot], _origin: (i32, i32), _dpi: f32) {}
     fn closing(&mut self) {}
@@ -1117,6 +1120,7 @@ impl Flyout {
         let panel_h = (ch + 2.0 * pady).min(max_h).min(room.max(160.0));
         self.overflow = if self.full { 0.0 } else { (ch + 2.0 * pady - panel_h).max(0.0) };
         self.scroll = self.scroll.clamp(0.0, self.overflow);
+        self.content.visible(self.scroll, panel_h - 2.0 * pady);
         let total_h = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
         let Some(mut pm) = Pixmap::new(pw, total_h) else { return };
         // shadow + panel
@@ -1208,6 +1212,7 @@ impl Flyout {
         let ox = (sw as f32 / s - w) / 2.0 + padx;
         let oy = (sh as f32 / s - panel_h) / 2.0 + pady;
         let mut spots = Vec::new();
+        self.content.visible(0.0, panel_h);
         {
             let cw = w - 2.0 * padx;
             let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };

@@ -936,12 +936,48 @@ pub fn image_bytes(bytes: &[u8], max_px: u32) -> Option<Pixmap> {
     }
 }
 
+/// Decode an image file into exactly `w`×`h` premultiplied BGRA, keeping its proportions filled: the
+/// wallpaper grid's thumbnails are screen-shaped whatever shape the picture is.
+pub fn image_file_sized(path: &str, w: u32, h: u32) -> Option<Pixmap> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wp = wide(path);
+        let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        decode_as(&f, &dec, w.max(h), |_, _| (w, h))
+    }
+}
+
+/// Decode an encoded image held in memory into exactly `w`×`h` premultiplied BGRA (ZIP entries are unpacked
+/// inside the archive and never written out).
+pub fn image_bytes_sized(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let st = f.CreateStream().ok()?;
+        st.InitializeFromMemory(bytes).ok()?;
+        let dec = f.CreateDecoderFromStream(&st, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        decode_as(&f, &dec, w.max(h), |_, _| (w, h))
+    }
+}
+
 unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32) -> Option<Pixmap> {
+    decode_as(f, dec, max_px, |w, h| {
+        let s = (max_px as f64 / w.max(h) as f64).min(1.0);
+        (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1))
+    })
+}
+
+unsafe fn decode_as(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, target: u32, size: impl Fn(u32, u32) -> (u32, u32)) -> Option<Pixmap> {
     {
         let mut frame = dec.GetFrame(0).ok()?;
         if dec.GetContainerFormat().ok() == Some(GUID_ContainerFormatIco) {
             // ICO frames are alternative sizes; other multi-frame images keep their first frame.
-            let rank = |edge: u32| (edge < max_px, edge.abs_diff(max_px));
+            let rank = |edge: u32| (edge < target, edge.abs_diff(target));
             let mut best = None;
             for i in 0..dec.GetFrameCount().unwrap_or(0) {
                 let Ok(candidate) = dec.GetFrame(i) else { continue };
@@ -959,8 +995,8 @@ unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32) -
         if w == 0 || h == 0 {
             return None;
         }
-        let s = (max_px as f64 / w.max(h) as f64).min(1.0);
-        let (dw, dh) = (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1));
+        let (dw, dh) = size(w, h);
+        let (dw, dh) = (dw.max(1), dh.max(1));
         let sc = f.CreateBitmapScaler().ok()?;
         sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let cv = f.CreateFormatConverter().ok()?;
