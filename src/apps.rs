@@ -8,76 +8,7 @@ use std::time::Instant;
 
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT, MARGIN};
 use crate::i18n::t;
-use crate::launchpad::{ease_out, refresh, App, BLINK_MS, CATALOG, NOTIFY, RESULTS_IN_MS};
-
-/// Categories in the order macOS shows them; an app goes in the first whose words its name has.
-const CATS: [(&str, &[&str]); 9] = [
-    ("Utilities", &[
-        "settings", "control panel", "task manager", "calculator", "notepad", "explorer", "7-zip", "winrar",
-        "everything", "powertoys", "security", "defender", "recovery", "disk", "registry", "device manager",
-        "remote desktop", "magnifier", "narrator", "keyboard", "character map", "system", "windows tools",
-        "nvidia", "amd", "intel", "msi", "asus", "armoury", "predator", "acer", "logitech", "razer", "corsair",
-        "driver", "update", "backup", "vpn", "tailscale", "wireguard", "cpu-z", "hwinfo", "afterburner", "rufus",
-        "snipping", "clock", "alarm", "print", "scan", "cleanup", "defrag", "odbc", "services", "event viewer",
-        "performance", "resource monitor", "sense", "macdock", "bluetooth", "quick assist", "winget", "installer",
-    ]),
-    ("Productivity & Finance", &[
-        "word", "excel", "powerpoint", "outlook", "onenote", "office", "notion", "obsidian", "calendar", "mail",
-        "to do", "todo", "acrobat", "pdf", "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "zen",
-        "browser", "claude", "chatgpt", "copilot", "gemini", "onedrive", "dropbox", "drive", "bank", "finance",
-        "money", "wallet", "sticky", "teamviewer", "anydesk", "access", "publisher", "project", "visio",
-        "libreoffice", "wps", "evernote", "trello", "todoist", "1password", "bitwarden", "keepass",
-    ]),
-    ("Entertainment", &[
-        "spotify", "netflix", "vlc", "media player", "music", "movies", "tv", "youtube", "prime video", "disney",
-        "twitch", "potplayer", "mpv", "itunes", "apple music", "deezer", "tidal", "plex", "kodi", "jellyfin",
-        "stremio", "podcast", "radio",
-    ]),
-    ("Information & Reading", &[
-        "news", "weather", "maps", "books", "kindle", "reader", "wikipedia", "stocks", "tips", "get help",
-        "feedback", "dictionary", "translate", "learn", "duolingo", "manual",
-    ]),
-    ("Social", &[
-        "discord", "whatsapp", "telegram", "teams", "zoom", "slack", "skype", "messenger", "line", "signal",
-        "instagram", "facebook", "threads", "phone link", "wechat", "viber", "people", "meet", "webex",
-    ]),
-    ("Creativity", &[
-        "photoshop", "illustrator", "premiere", "after effects", "lightroom", "blender", "figma", "canva",
-        "davinci", "resolve", "gimp", "krita", "inkscape", "paint", "photos", "clipchamp", "obs", "audacity",
-        "capcut", "affinity", "camera", "fl studio", "ableton", "audition", "media encoder", "handbrake",
-        "sound recorder", "voice recorder", "studio", "3d", "draw", "sketch", "cinema", "reaper",
-    ]),
-    ("Developer Tools", &[
-        "code", "visual studio", "git", "terminal", "powershell", "python", "node", "docker", "intellij",
-        "pycharm", "webstorm", "rider", "clion", "cursor", "postman", "wsl", "ubuntu", "command prompt", "sublime",
-        "notepad++", "jetbrains", "unity", "unreal", "godot", "rust", "ollama", "lm studio", "android studio",
-        "xampp", "mysql", "postgres", "sql", "dbeaver", "putty", "winscp", "filezilla", "wireshark", "ghidra",
-        "ida", "x64dbg", "debug", "sdk", "developer", "java", "neovim", "vim", "emacs", "insomnia", "anaconda",
-        "jupyter", "kiro", "windsurf", "zed",
-    ]),
-    ("Games", &[
-        "steam", "epic games", "game", "xbox", "minecraft", "riot", "valorant", "league of legends", "battle.net",
-        "ubisoft", "ea app", "origin", "gog", "playnite", "roblox", "solitaire", "launcher", "genshin", "honkai",
-        "rockstar", "nexus mods", "retroarch", "emulator", "yuzu", "ryujinx", "dolphin", "pcsx",
-    ]),
-    ("Other", &[]),
-];
-const OTHER: usize = CATS.len() - 1;
-
-/// Which category an app belongs in, from its name.
-fn category(name: &str) -> usize {
-    let n = name.to_lowercase();
-    // whole words only for short keys ("tv", "arc", "obs", "ida"), so "Activity" is not TV
-    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric() && c != '+' && c != '-' && c != '.').filter(|w| !w.is_empty()).collect();
-    let has = |k: &str| if k.len() <= 4 && !k.contains(' ') { words.contains(&k) } else { n.contains(k) };
-    // the more specific groups first: "Visual Studio Code" is a developer tool before it is "studio"
-    for &c in &[6usize, 7, 4, 2, 5, 3, 1, 0] {
-        if CATS[c].1.iter().any(|k| has(k)) {
-            return c;
-        }
-    }
-    OTHER
-}
+use crate::launchpad::{classify, ease_out, refresh, App, BLINK_MS, CATALOG, CATS, NOTIFY, RESULTS_IN_MS};
 
 /// Where the apps opened from here are remembered, newest first.
 fn recents_path() -> String {
@@ -199,7 +130,7 @@ impl Apps {
     }
 
     fn sort_out(&mut self) {
-        self.cat_of = self.apps.iter().map(|a| category(&a.name)).collect();
+        self.cat_of = self.apps.iter().map(|a| classify(&a.name, &a.spec)).collect();
         self.cats = (0..CATS.len()).filter(|c| self.cat_of.contains(c)).collect();
         if self.cat.is_some_and(|c| !self.cats.contains(&c)) {
             self.cat = None;
@@ -682,16 +613,16 @@ mod tests {
 
     #[test]
     fn categories_from_names() {
-        assert_eq!(CATS[category("Visual Studio Code")].0, "Developer Tools");
-        assert_eq!(CATS[category("Discord")].0, "Social");
-        assert_eq!(CATS[category("Spotify")].0, "Entertainment");
-        assert_eq!(CATS[category("Steam")].0, "Games");
-        assert_eq!(CATS[category("Google Chrome")].0, "Productivity & Finance");
-        assert_eq!(CATS[category("Adobe Photoshop 2025")].0, "Creativity");
-        assert_eq!(CATS[category("Task Manager")].0, "Utilities");
-        assert_eq!(CATS[category("Weather")].0, "Information & Reading");
+        assert_eq!(CATS[classify("Visual Studio Code", "")].0, "Developer");
+        assert_eq!(CATS[classify("Discord", "")].0, "Social");
+        assert_eq!(CATS[classify("微信", "Tencent.WeChat")].0, "Social");
+        assert_eq!(CATS[classify("Spotify", "")].0, "Media");
+        assert_eq!(CATS[classify("Steam", "")].0, "Games");
+        assert_eq!(CATS[classify("Google Chrome", "")].0, "Office");
+        assert_eq!(CATS[classify("Adobe Photoshop 2025", "")].0, "Media");
+        assert_eq!(CATS[classify("Task Manager", "")].0, "Utilities");
         // short keys match whole words only
-        assert_eq!(CATS[category("Activity Tracker")].0, "Other");
+        assert_eq!(CATS[classify("Activity Tracker", "")].0, "Other");
     }
 
     #[test]
@@ -701,8 +632,8 @@ mod tests {
         assert_eq!(a.apps[a.recent[0]].name, "Spotify");
         assert_eq!(a.shown.len(), 5);
         // only categories with apps get a chip
-        assert!(!a.cats.contains(&3), "no Information & Reading apps");
-        a.set_cat(Some(4));
+        assert!(!a.cats.contains(&5), "no Utilities apps");
+        a.set_cat(Some(0));
         assert!(a.recent.is_empty());
         assert_eq!(a.shown.iter().map(|&i| a.apps[i].name.as_str()).collect::<Vec<_>>(), ["Discord"]);
         assert!(matches!(a.escape(), Cmd::None));

@@ -68,6 +68,9 @@ pub enum Key {
     WallpaperShuffle,
     WallpaperForceOverride,
     WallpaperInterval,
+    LaunchpadHideTools,
+    DynamicIsland,
+    IslandStyle,
 }
 
 pub enum Change {
@@ -92,10 +95,12 @@ pub enum Change {
 
 const STYLES: [&str; 2] = ["apps", "classic"];
 const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
+const ISLAND_STYLES: [&str; 2] = ["pill", "notch"];
+const ISLAND_STYLE_NAMES: [&str; 2] = ["Pill", "Notch"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
 const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 5] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WallpaperInterval];
+const CHOICES: [Key; 6] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WallpaperInterval, Key::IslandStyle];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -149,6 +154,12 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             let l = STYLES[(v.round() as usize).min(STYLES.len() - 1)];
             let changed = c.launchpad_style != l;
             c.launchpad_style = l.into();
+            return changed;
+        }
+        Key::IslandStyle => {
+            let s = ISLAND_STYLES[(v.round() as usize).min(ISLAND_STYLES.len() - 1)];
+            let changed = c.island_style != s;
+            c.island_style = s.into();
             return changed;
         }
         Key::Seasonal => {
@@ -221,6 +232,8 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::WallpaperEnabled => Some(&mut c.wallpaper_enabled),
         Key::WallpaperShuffle => Some(&mut c.wallpaper_shuffle),
         Key::WallpaperForceOverride => Some(&mut c.wallpaper_force_override),
+        Key::LaunchpadHideTools => Some(&mut c.launchpad_hide_tools),
+        Key::DynamicIsland => Some(&mut c.dynamic_island),
     };
     match flag {
         Some(f) => {
@@ -351,7 +364,11 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
             if c.dock_tint == "color" { glass.push(Row::Swatches(Key::DockTintColor, "Tint colour")); }
             if c.dock_tint != "none" { glass.push(Row::Slider(Key::DockTintStrength, "Tint strength", 0.0, 1.0)); }
             v.push(("Glass", glass));
-            v.push(("", vec![Row::Dropdown(Key::InterfaceFont), Row::Choice(Key::LaunchpadStyle, "All apps", &STYLE_NAMES)]));
+            v.push(("", vec![
+                Row::Dropdown(Key::InterfaceFont),
+                Row::Choice(Key::LaunchpadStyle, "All apps", &STYLE_NAMES),
+                Row::Switch(Key::LaunchpadHideTools, "Hide system tools in Launchpad"),
+            ]));
             let mut xmas = vec![Row::Choice(Key::Seasonal, "Christmas theme", &SEASON_NAMES)];
             if c.seasonal != "off" { xmas.push(Row::Switch(Key::Snow, "Snow in the menu bar")); }
             v.push(("Christmas", xmas));
@@ -366,6 +383,11 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
                 bar.push(Row::Switch(Key::MenuBarSolid, "Solid menu bar when a window is maximized"));
             }
             v.push(("", bar));
+            let mut isl = vec![Row::Switch(Key::DynamicIsland, "Dynamic Island")];
+            if c.dynamic_island {
+                isl.push(Row::Choice(Key::IslandStyle, "Island style", &ISLAND_STYLE_NAMES));
+            }
+            v.push(("Dynamic Island", isl));
             v.push(("", vec![Row::Switch(Key::HideTaskbar, "Hide the Windows taskbar")]));
         }
         3 => {
@@ -770,6 +792,9 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::WallpaperShuffle => b(c.wallpaper_shuffle),
         Key::WallpaperForceOverride => b(c.wallpaper_force_override),
         Key::WallpaperInterval => match c.wallpaper_interval_mins { 1 => 0.0, 5 => 1.0, 15 => 2.0, 60 => 4.0, _ => 3.0 },
+        Key::LaunchpadHideTools => b(c.launchpad_hide_tools),
+        Key::DynamicIsland => b(c.dynamic_island),
+        Key::IslandStyle => ISLAND_STYLES.iter().position(|s| *s == c.island_style).unwrap_or(0) as f64,
     }
 }
 
@@ -778,13 +803,14 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 43] = [
+const ALL: [Key; 46] = [
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::WinSpotlight, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::MenuBarSolid,
     Key::WallpaperEnabled, Key::WallpaperShuffle, Key::WallpaperForceOverride, Key::WallpaperInterval,
+    Key::LaunchpadHideTools, Key::DynamicIsland, Key::IslandStyle,
 ];
 
 fn id_of(k: Key) -> u32 {

@@ -1,0 +1,1398 @@
+//! Dynamic Island: a native macOS/iPhone-inspired floating capsule at the top center of the primary screen.
+//!
+//! Features:
+//! - Pill (floating capsule) and Notch (flush top-edge) styles with damped spring morphing animations.
+//! - Live Media activity with rounded album art, dominant-color accent glow, animated equalizer bars, and
+//!   one-click Previous / Play-Pause / Next controls via Windows SMTC (`widget_data::media`).
+//! - Auto-dismissing Live HUD capsules for system volume changes, AC power/charging changes, and alerts.
+//! - Built-in Focus (Pomodoro) timer with 5/15/25 min presets and live compact countdown.
+//! - File Drop Shelf (`WM_DROPFILES` -> `CF_HDROP` clipboard) for quick drag-and-paste file staging.
+//! - 0% CPU sleep when idle; automatically hides during fullscreen apps/games.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+use windows::core::w;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DROPFILES, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::display::Display;
+use crate::gfx::{self, Font, Surface};
+use crate::i18n::t;
+use crate::widget_data::{self, Media};
+use crate::{push, Ev};
+
+const CANVAS_W: f32 = 420.0;
+const CANVAS_H: f32 = 186.0;
+const PAD_TOP_PILL: f32 = 8.0;
+const SHADOW_PAD: f32 = 14.0;
+const TIMER_POLL: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const CF_HDROP: u32 = 15;
+
+pub enum IslandEv {
+    Move(i32, i32),
+    Leave,
+    Down(i32, i32),
+    Up(i32, i32),
+    RightUp,
+    Timer(usize),
+    DropFiles(Vec<String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Media,
+    Pomodoro,
+    Shelf,
+}
+
+#[derive(Clone, Debug)]
+enum Hud {
+    Volume(f32),
+    Charging(u8, bool),
+    ShelfAdded(usize),
+    PomodoroDone,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Hit {
+    id: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Hit {
+    fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+const ID_BODY: u32 = 1;
+const ID_COLLAPSE: u32 = 2;
+const ID_TAB_MEDIA: u32 = 10;
+const ID_TAB_POMO: u32 = 11;
+const ID_TAB_SHELF: u32 = 12;
+const ID_MEDIA_PREV: u32 = 20;
+const ID_MEDIA_PLAY: u32 = 21;
+const ID_MEDIA_NEXT: u32 = 22;
+const ID_POMO_TOGGLE: u32 = 30;
+const ID_POMO_RESET: u32 = 31;
+const ID_POMO_5: u32 = 32;
+const ID_POMO_15: u32 = 33;
+const ID_POMO_25: u32 = 34;
+const ID_SHELF_COPY: u32 = 40;
+const ID_SHELF_CLEAR: u32 = 41;
+
+/// Critically/slightly under-damped 1D spring for fluid macOS/iOS capsule morphing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spring1D {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+}
+
+impl Spring1D {
+    pub(crate) fn new(v: f32) -> Self {
+        Self { value: v, velocity: 0.0, target: v }
+    }
+
+    pub(crate) fn snap(&mut self, v: f32) {
+        self.value = v;
+        self.target = v;
+        self.velocity = 0.0;
+    }
+
+    pub(crate) fn step(&mut self, dt: f32, stiffness: f32, damping: f32) -> bool {
+        let dt = dt.clamp(0.001, 0.033);
+        let disp = self.value - self.target;
+        let accel = -stiffness * disp - damping * self.velocity;
+        self.velocity += accel * dt;
+        self.value += self.velocity * dt;
+        if (self.value - self.target).abs() < 0.08 && self.velocity.abs() < 0.25 {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        (self.value - self.target).abs() >= 0.08 || self.velocity.abs() >= 0.25
+    }
+}
+
+/// Pomodoro focus timer state.
+#[derive(Clone, Debug)]
+pub(crate) struct Pomodoro {
+    pub total_secs: u32,
+    pub remaining_secs: u32,
+    pub running: bool,
+    last_tick: Option<Instant>,
+}
+
+impl Pomodoro {
+    pub(crate) fn new(mins: u32) -> Self {
+        let s = mins * 60;
+        Self { total_secs: s, remaining_secs: s, running: false, last_tick: None }
+    }
+
+    pub(crate) fn set_mins(&mut self, mins: u32) {
+        self.total_secs = mins * 60;
+        self.remaining_secs = self.total_secs;
+        self.running = false;
+        self.last_tick = None;
+    }
+
+    pub(crate) fn toggle(&mut self) {
+        if self.remaining_secs == 0 {
+            self.remaining_secs = self.total_secs;
+        }
+        self.running = !self.running;
+        self.last_tick = if self.running { Some(Instant::now()) } else { None };
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.remaining_secs = self.total_secs;
+        self.running = false;
+        self.last_tick = None;
+    }
+
+    /// Returns true once when the timer reaches 00:00.
+    pub(crate) fn tick(&mut self, now: Instant) -> bool {
+        if !self.running {
+            return false;
+        }
+        let Some(prev) = self.last_tick else {
+            self.last_tick = Some(now);
+            return false;
+        };
+        let elapsed = now.duration_since(prev).as_secs() as u32;
+        if elapsed == 0 {
+            return false;
+        }
+        self.last_tick = Some(prev + Duration::from_secs(elapsed as u64));
+        if elapsed >= self.remaining_secs {
+            self.remaining_secs = 0;
+            self.running = false;
+            self.last_tick = None;
+            return true;
+        }
+        self.remaining_secs -= elapsed;
+        false
+    }
+
+    pub(crate) fn progress(&self) -> f32 {
+        if self.total_secs == 0 {
+            return 0.0;
+        }
+        1.0 - (self.remaining_secs as f32 / self.total_secs as f32).clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn label(&self) -> String {
+        format!("{:02}:{:02}", self.remaining_secs / 60, self.remaining_secs % 60)
+    }
+}
+
+/// Extract a vivid accent RGB from an album-art pixmap for the Dynamic Island glow & spectrum.
+pub(crate) fn dominant_accent(pm: &Pixmap) -> (u8, u8, u8) {
+    let data = pm.data();
+    let mut best_score = 0.0f32;
+    let mut best_rgb = (90u8, 175u8, 255u8);
+    let step = (data.len() / 4 / 128).max(1);
+    for px in data.chunks_exact(4).step_by(step) {
+        let a = px[3];
+        if a < 180 {
+            continue;
+        }
+        // tiny_skia premultiplied RGBA
+        let af = a as f32 / 255.0;
+        let r = (px[0] as f32 / af).min(255.0);
+        let g = (px[1] as f32 / af).min(255.0);
+        let b = (px[2] as f32 / af).min(255.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let sat = if max > 1.0 { (max - min) / max } else { 0.0 };
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        // Prefer saturated, mid-bright colors that glow nicely on obsidian
+        let score = sat * (1.0 - (lum - 0.58).abs() * 1.4);
+        if score > best_score && lum > 0.22 {
+            best_score = score;
+            best_rgb = (r as u8, g as u8, b as u8);
+        }
+    }
+    // Lift very dark accents slightly so they stay legible on dark glass
+    let (r, g, b) = best_rgb;
+    (r.max(70), g.max(70), b.max(70))
+}
+
+/// Shared hit-rect geometry stored on the window so `WM_NCHITTEST` passes clicks outside the capsule through.
+#[repr(C)]
+struct WindowHitBox {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+pub struct Island {
+    pub hwnd: HWND,
+    display: Display,
+    dpi: f32,
+    style: String, // "pill" or "notch"
+    menu_bar: bool,
+    reduce_motion: bool,
+    hidden: bool,
+    surface: Option<Surface>,
+
+    expanded: bool,
+    hovered: bool,
+    hover_id: Option<u32>,
+    pressed_id: Option<u32>,
+    tracking: bool,
+    tab: Tab,
+
+    w_spring: Spring1D,
+    h_spring: Spring1D,
+    last_frame: Option<Instant>,
+    eq_phase: f32,
+
+    media: Option<Media>,
+    media_gen: u64,
+    accent: (u8, u8, u8),
+
+    last_vol: Option<f32>,
+    last_ac: Option<bool>,
+    battery_pct: Option<u8>,
+    charging: bool,
+    clock_text: String,
+
+    hud: Option<(Hud, Instant)>,
+    pomo: Pomodoro,
+    shelf: Vec<String>,
+    shelf_copied_until: Option<Instant>,
+
+    hits: Vec<Hit>,
+    win_x: i32,
+    win_y: i32,
+}
+
+pub fn create_window() -> HWND {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls = w!("MacDockDynamicIsland");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let hwnd = CreateWindowExW(ex, cls, w!("MacDock Island"), WS_POPUP, 0, 0, 1, 1, None, None, hinst, None).unwrap();
+        let box_ptr = Box::into_raw(Box::new(WindowHitBox { left: 0, top: 0, right: 0, bottom: 0 }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, box_ptr as isize);
+        DragAcceptFiles(hwnd, true);
+        hwnd
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowHitBox;
+            if !ptr.is_null() {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let hb = &*ptr;
+                if pt.x >= hb.left && pt.x <= hb.right && pt.y >= hb.top && pt.y <= hb.bottom {
+                    return LRESULT(HTCLIENT as isize);
+                }
+            }
+            return LRESULT(HTTRANSPARENT as isize);
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            push(Ev::Island(IslandEv::Move(x, y)));
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            push(Ev::Island(IslandEv::Leave));
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            push(Ev::Island(IslandEv::Down(x, y)));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            push(Ev::Island(IslandEv::Up(x, y)));
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            push(Ev::Island(IslandEv::RightUp));
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            push(Ev::Island(IslandEv::Timer(wparam.0)));
+            return LRESULT(0);
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        paths.push(String::from_utf16_lossy(&buf[..got as usize]));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                push(Ev::Island(IslandEv::DropFiles(paths)));
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WindowHitBox;
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+impl Island {
+    pub fn new(hwnd: HWND, style: String, menu_bar: bool, reduce_motion: bool) -> Self {
+        let display = Display::primary();
+        let dpi = display.scale as f32;
+        let mut s = Self {
+            hwnd,
+            display,
+            dpi,
+            style,
+            menu_bar,
+            reduce_motion,
+            hidden: false,
+            surface: None,
+            expanded: false,
+            hovered: false,
+            hover_id: None,
+            pressed_id: None,
+            tracking: false,
+            tab: Tab::Media,
+            w_spring: Spring1D::new(172.0),
+            h_spring: Spring1D::new(32.0),
+            last_frame: None,
+            eq_phase: 0.0,
+            media: None,
+            media_gen: 0,
+            accent: (10, 132, 255),
+            last_vol: crate::sysctl::volume(),
+            last_ac: None,
+            battery_pct: None,
+            charging: false,
+            clock_text: current_clock(),
+            hud: None,
+            pomo: Pomodoro::new(25),
+            shelf: Vec::new(),
+            shelf_copied_until: None,
+            hits: Vec::new(),
+            win_x: 0,
+            win_y: 0,
+        };
+        s.poll_power(false);
+        s
+    }
+
+    pub fn start(&mut self) {
+        self.reposition();
+        self.poll_data();
+        let (tw, th) = self.target_size();
+        self.w_spring.snap(tw);
+        self.h_spring.snap(th);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_POLL, 350, None);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.draw();
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = widget_data::media(false);
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_POLL);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    pub fn update_settings(&mut self, style: &str, menu_bar: bool, reduce_motion: bool) {
+        let pos_changed = self.style != style || self.menu_bar != menu_bar;
+        self.style = style.to_string();
+        self.menu_bar = menu_bar;
+        self.reduce_motion = reduce_motion;
+        if pos_changed {
+            self.reposition();
+        }
+        self.sync_targets();
+        self.draw();
+    }
+
+    pub fn display_changed(&mut self) {
+        self.display = Display::primary();
+        self.dpi = self.display.scale as f32;
+        self.surface = None;
+        self.reposition();
+        self.draw();
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if hidden {
+            self.expanded = false;
+            unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+        } else {
+            unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
+            self.draw();
+        }
+    }
+
+    pub fn collapse_if_expanded(&mut self) {
+        if self.expanded {
+            self.expanded = false;
+            self.sync_targets();
+            self.draw();
+        }
+    }
+
+    pub fn awake(&self) -> bool {
+        if self.hidden {
+            return false;
+        }
+        self.w_spring.active()
+            || self.h_spring.active()
+            || self.media.as_ref().is_some_and(|m| m.playing)
+            || self.hud.is_some()
+    }
+
+    pub fn frame(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let now = Instant::now();
+        let dt = self.last_frame.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
+        self.last_frame = Some(now);
+
+        if let Some((_, until)) = self.hud {
+            if now >= until {
+                self.hud = None;
+                self.sync_targets();
+            }
+        }
+        if let Some(until) = self.shelf_copied_until {
+            if now >= until {
+                self.shelf_copied_until = None;
+            }
+        }
+
+        if self.reduce_motion {
+            let (tw, th) = self.target_size();
+            self.w_spring.snap(tw);
+            self.h_spring.snap(th);
+        } else {
+            self.w_spring.step(dt, 290.0, 25.0);
+            self.h_spring.step(dt, 290.0, 25.0);
+        }
+        if self.media.as_ref().is_some_and(|m| m.playing) {
+            self.eq_phase = (self.eq_phase + dt * 6.5) % 628.0;
+        }
+        self.draw();
+    }
+
+    pub fn handle(&mut self, ev: IslandEv) {
+        match ev {
+            IslandEv::Move(x, y) => {
+                if !self.tracking {
+                    self.tracking = true;
+                    unsafe {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                }
+                let (dx, dy) = (x as f32 / self.dpi, y as f32 / self.dpi);
+                let prev_hov = self.hovered;
+                let prev_id = self.hover_id;
+                self.hovered = true;
+                self.hover_id = self.hit_test(dx, dy);
+                if prev_hov != self.hovered || prev_id != self.hover_id {
+                    self.sync_targets();
+                    self.draw();
+                }
+            }
+            IslandEv::Leave => {
+                self.tracking = false;
+                self.hovered = false;
+                self.hover_id = None;
+                self.pressed_id = None;
+                self.sync_targets();
+                self.draw();
+            }
+            IslandEv::Down(x, y) => {
+                let (dx, dy) = (x as f32 / self.dpi, y as f32 / self.dpi);
+                self.pressed_id = self.hit_test(dx, dy);
+                self.draw();
+            }
+            IslandEv::Up(x, y) => {
+                let (dx, dy) = (x as f32 / self.dpi, y as f32 / self.dpi);
+                let hit = self.hit_test(dx, dy);
+                let pressed = self.pressed_id.take();
+                if let Some(id) = hit {
+                    if pressed.is_none() || pressed == Some(id) {
+                        self.on_click(id);
+                    }
+                }
+                self.draw();
+            }
+            IslandEv::RightUp => {
+                if self.expanded {
+                    self.expanded = false;
+                } else {
+                    self.expanded = true;
+                }
+                self.sync_targets();
+                self.draw();
+            }
+            IslandEv::Timer(TIMER_POLL) => {
+                if !self.hidden {
+                    self.poll_data();
+                }
+            }
+            IslandEv::Timer(_) => {}
+            IslandEv::DropFiles(paths) => {
+                let added = self.add_shelf_files(paths);
+                if added > 0 {
+                    if self.expanded {
+                        self.tab = Tab::Shelf;
+                    } else {
+                        self.show_hud(Hud::ShelfAdded(added), 2200);
+                    }
+                    self.sync_targets();
+                    self.draw();
+                }
+            }
+        }
+    }
+
+    fn on_click(&mut self, id: u32) {
+        match id {
+            ID_BODY => {
+                if !self.expanded {
+                    self.expanded = true;
+                    // Auto-pick the most relevant tab when opening
+                    if self.media.as_ref().is_some_and(|m| m.playing) {
+                        self.tab = Tab::Media;
+                    } else if self.pomo.running {
+                        self.tab = Tab::Pomodoro;
+                    } else if !self.shelf.is_empty() {
+                        self.tab = Tab::Shelf;
+                    }
+                    self.sync_targets();
+                }
+            }
+            ID_COLLAPSE => {
+                self.expanded = false;
+                self.sync_targets();
+            }
+            ID_TAB_MEDIA => self.tab = Tab::Media,
+            ID_TAB_POMO => self.tab = Tab::Pomodoro,
+            ID_TAB_SHELF => self.tab = Tab::Shelf,
+            ID_MEDIA_PREV => widget_data::media_cmd(0),
+            ID_MEDIA_PLAY => widget_data::media_cmd(1),
+            ID_MEDIA_NEXT => widget_data::media_cmd(2),
+            ID_POMO_TOGGLE => {
+                self.pomo.toggle();
+                self.sync_targets();
+            }
+            ID_POMO_RESET => {
+                self.pomo.reset();
+                self.sync_targets();
+            }
+            ID_POMO_5 => self.pomo.set_mins(5),
+            ID_POMO_15 => self.pomo.set_mins(15),
+            ID_POMO_25 => self.pomo.set_mins(25),
+            ID_SHELF_COPY => {
+                if copy_files_to_clipboard(&self.shelf) {
+                    self.shelf_copied_until = Some(Instant::now() + Duration::from_millis(1600));
+                }
+            }
+            ID_SHELF_CLEAR => {
+                self.shelf.clear();
+                self.shelf_copied_until = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn add_shelf_files(&mut self, paths: Vec<String>) -> usize {
+        let mut seen: HashSet<String> = self.shelf.iter().cloned().collect();
+        let mut added = 0;
+        for p in paths {
+            if seen.insert(p.clone()) {
+                self.shelf.push(p);
+                added += 1;
+            }
+        }
+        if self.shelf.len() > 24 {
+            let drop_n = self.shelf.len() - 24;
+            self.shelf.drain(0..drop_n);
+        }
+        added
+    }
+
+    fn show_hud(&mut self, hud: Hud, ms: u64) {
+        self.hud = Some((hud, Instant::now() + Duration::from_millis(ms)));
+        self.sync_targets();
+    }
+
+    fn poll_power(&mut self, trigger_hud: bool) {
+        let mut st = SYSTEM_POWER_STATUS::default();
+        if unsafe { GetSystemPowerStatus(&mut st) }.is_ok() {
+            let pct = if st.BatteryLifePercent <= 100 { Some(st.BatteryLifePercent) } else { None };
+            let ac = st.ACLineStatus == 1;
+            self.battery_pct = pct;
+            self.charging = ac && pct.is_some();
+            if let Some(prev) = self.last_ac {
+                if trigger_hud && prev != ac && pct.is_some() {
+                    self.show_hud(Hud::Charging(pct.unwrap_or(100), ac), 2200);
+                }
+            }
+            self.last_ac = Some(ac);
+        }
+    }
+
+    fn poll_data(&mut self) {
+        let mut dirty = false;
+        let now = Instant::now();
+
+        // 1. Clock
+        let clk = current_clock();
+        if clk != self.clock_text {
+            self.clock_text = clk;
+            dirty = true;
+        }
+
+        // 2. Media session
+        let (media, gen) = widget_data::media(true);
+        if gen != self.media_gen {
+            self.media_gen = gen;
+            if let Some(ref m) = media {
+                if let Some(ref art) = m.art {
+                    self.accent = dominant_accent(art);
+                } else {
+                    self.accent = (10, 132, 255);
+                }
+            }
+            self.media = media;
+            self.sync_targets();
+            dirty = true;
+        }
+
+        // 3. Volume HUD detection
+        if let Some(vol) = crate::sysctl::volume() {
+            if let Some(prev) = self.last_vol {
+                if (vol - prev).abs() >= 0.015 {
+                    self.last_vol = Some(vol);
+                    if !self.expanded {
+                        self.show_hud(Hud::Volume(vol), 1800);
+                    }
+                    dirty = true;
+                }
+            } else {
+                self.last_vol = Some(vol);
+            }
+        }
+
+        // 4. AC / Battery HUD detection
+        let prev_pct = self.battery_pct;
+        let prev_chg = self.charging;
+        self.poll_power(true);
+        if prev_pct != self.battery_pct || prev_chg != self.charging {
+            dirty = true;
+        }
+
+        // 5. Pomodoro tick
+        let prev_rem = self.pomo.remaining_secs;
+        if self.pomo.tick(now) {
+            unsafe { let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK); }
+            self.show_hud(Hud::PomodoroDone, 3200);
+            dirty = true;
+        } else if self.pomo.remaining_secs != prev_rem {
+            dirty = true;
+        }
+
+        // 6. HUD expiry
+        if let Some((_, until)) = self.hud {
+            if now >= until {
+                self.hud = None;
+                self.sync_targets();
+                dirty = true;
+            }
+        }
+
+        if dirty {
+            self.draw();
+        }
+    }
+
+    fn target_size(&self) -> (f32, f32) {
+        if self.expanded {
+            return (388.0, 154.0);
+        }
+        let extra_w = if self.hovered { 12.0 } else { 0.0 };
+        let extra_h = if self.hovered { 2.0 } else { 0.0 };
+        if self.hud.is_some() {
+            return (242.0 + extra_w, 38.0 + extra_h);
+        }
+        if self.media.as_ref().is_some_and(|m| m.playing) {
+            return (252.0 + extra_w, 36.0 + extra_h);
+        }
+        if self.pomo.running {
+            return (196.0 + extra_w, 34.0 + extra_h);
+        }
+        (172.0 + extra_w, 32.0 + extra_h)
+    }
+
+    fn sync_targets(&mut self) {
+        let (tw, th) = self.target_size();
+        self.w_spring.target = tw;
+        self.h_spring.target = th;
+        if self.reduce_motion {
+            self.w_spring.snap(tw);
+            self.h_spring.snap(th);
+        }
+        self.last_frame = None;
+    }
+
+    fn reposition(&mut self) {
+        let r = self.display.rect;
+        let cw = (CANVAS_W * self.dpi).ceil() as i32;
+        let ch = (CANVAS_H * self.dpi).ceil() as i32;
+        let cx = r.left + (r.right - r.left - cw) / 2;
+        let top_dip = if self.style == "notch" {
+            0.0
+        } else if self.menu_bar {
+            34.0
+        } else {
+            PAD_TOP_PILL
+        };
+        let cy = r.top + (top_dip * self.dpi).round() as i32;
+        self.win_x = cx;
+        self.win_y = cy;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
+        }
+    }
+
+    fn hit_test(&self, dx: f32, dy: f32) -> Option<u32> {
+        // Reverse order so specific buttons win over the body hit region
+        self.hits.iter().rev().find(|h| h.contains(dx, dy)).map(|h| h.id)
+    }
+
+    fn draw(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let d = self.dpi;
+        let cw_px = (CANVAS_W * d).ceil() as u32;
+        let ch_px = (CANVAS_H * d).ceil() as u32;
+        let mut surf = match self.surface.take() {
+            Some(s) if s.w == cw_px && s.h == ch_px => s,
+            _ => match Surface::new(cw_px, ch_px) {
+                Some(s) => s,
+                None => return,
+            },
+        };
+        surf.bytes().fill(0);
+
+        let w = self.w_spring.value.clamp(120.0, CANVAS_W - 2.0 * SHADOW_PAD);
+        let h = self.h_spring.value.clamp(28.0, CANVAS_H - SHADOW_PAD - 6.0);
+        let x = (CANVAS_W - w) / 2.0;
+        let notch = self.style == "notch";
+        let y = if notch { 0.0 } else { 4.0 };
+        let rad = if self.expanded { 24.0 } else { (h / 2.0).min(19.0) };
+
+        // Update WM_NCHITTEST box in physical pixels
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut WindowHitBox;
+            if !ptr.is_null() {
+                (*ptr).left = ((x - 2.0) * d).floor() as i32;
+                (*ptr).top = ((y - 2.0_f32).max(0.0) * d).floor() as i32;
+                (*ptr).right = ((x + w + 2.0) * d).ceil() as i32;
+                (*ptr).bottom = ((y + h + 2.0) * d).ceil() as i32;
+            }
+        }
+
+        self.hits.clear();
+        self.hits.push(Hit { id: ID_BODY, x, y, w, h });
+
+        let mut pm = surf.pixmap();
+
+        // 1. Drop shadow
+        if let Some((sh, sx, sy)) = gfx::rrect_shadow(x * d, (y + 3.0) * d, w * d, h * d, rad * d, 9.0 * d, (0, 0, 0, 125)) {
+            gfx::blit_over(&mut pm, &sh, sx.round() as i32, sy.round() as i32);
+        }
+
+        // 2. Obsidian capsule body (notch has flat top corners)
+        let body_path = if notch {
+            notch_path(x * d, y * d, w * d, h * d, rad * d)
+        } else {
+            gfx::rrect(x * d, y * d, w * d, h * d, rad * d)
+        };
+        if let Some(ref path) = body_path {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.set_color(Color::from_rgba8(14, 15, 20, 245));
+            pm.fill_path(path, &p, FillRule::Winding, Transform::identity(), None);
+
+            // Subtle ambient border glow tinted with album art accent when playing
+            let playing = self.media.as_ref().is_some_and(|m| m.playing);
+            let (br, bg, bb, ba) = if playing {
+                (self.accent.0, self.accent.1, self.accent.2, if self.hovered || self.expanded { 135 } else { 90 })
+            } else {
+                (255, 255, 255, if self.hovered || self.expanded { 58 } else { 36 })
+            };
+            p.set_color(Color::from_rgba8(br, bg, bb, ba));
+            let stroke = Stroke { width: 1.0 * d, ..Default::default() };
+            pm.stroke_path(path, &p, &stroke, Transform::identity(), None);
+        }
+
+        // 3. Content
+        let show_expanded = self.expanded && h > 95.0;
+        if show_expanded {
+            self.draw_expanded(&mut pm, x, y, w, h);
+        } else {
+            self.draw_compact(&mut pm, x, y, w, h);
+        }
+
+        surf.present(self.hwnd, self.win_x, self.win_y);
+        self.surface = Some(surf);
+    }
+
+    fn draw_compact(&self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
+        let d = self.dpi;
+        let cy = y + h / 2.0;
+
+        // Priority 1: Live HUD toast
+        if let Some((ref hud, _)) = self.hud {
+            match hud {
+                Hud::Volume(v) => {
+                    let pct = (v * 100.0).round() as u32;
+                    draw_glyph(pm, (x + 18.0) * d, cy * d, if pct == 0 { '\u{E74F}' } else { '\u{E767}' }, 13.0 * d, (240, 244, 255));
+                    let bar_x = x + 36.0;
+                    let bar_w = (w - 86.0).max(40.0);
+                    fill_rrect(pm, bar_x * d, (cy - 3.0) * d, bar_w * d, 6.0 * d, 3.0 * d, (255, 255, 255, 45));
+                    fill_rrect(pm, bar_x * d, (cy - 3.0) * d, (bar_w * v.clamp(0.0, 1.0)).max(4.0) * d, 6.0 * d, 3.0 * d, (10, 132, 255, 255));
+                    draw_text_mid(pm, (bar_x + bar_w + 8.0) * d, cy * d, &format!("{pct}%"), 11.5 * d, 600, (240, 244, 255), None);
+                }
+                Hud::Charging(pct, ac) => {
+                    let col = if *ac { (52, 211, 106) } else { (255, 180, 60) };
+                    draw_glyph(pm, (x + 18.0) * d, cy * d, if *ac { '\u{E945}' } else { '\u{E83F}' }, 13.0 * d, col);
+                    let lbl = if *ac {
+                        format!("{} {}%", t("Charging"), pct)
+                    } else {
+                        format!("{} {}%", t("Battery"), pct)
+                    };
+                    draw_text_mid(pm, (x + 34.0) * d, cy * d, &lbl, 12.0 * d, 600, (240, 244, 255), Some((w - 48.0) * d));
+                }
+                Hud::ShelfAdded(n) => {
+                    draw_glyph(pm, (x + 18.0) * d, cy * d, '\u{E8B7}', 13.0 * d, (100, 190, 255));
+                    let lbl = format!("+{} {}", n, t("files staged"));
+                    draw_text_mid(pm, (x + 34.0) * d, cy * d, &lbl, 12.0 * d, 600, (240, 244, 255), Some((w - 48.0) * d));
+                }
+                Hud::PomodoroDone => {
+                    draw_glyph(pm, (x + 18.0) * d, cy * d, '\u{EA8F}', 13.0 * d, (255, 159, 10));
+                    draw_text_mid(pm, (x + 34.0) * d, cy * d, t("Focus Complete!"), 12.0 * d, 600, (255, 220, 160), Some((w - 48.0) * d));
+                }
+            }
+            return;
+        }
+
+        // Priority 2: Now Playing live activity
+        if let Some(ref m) = self.media {
+            if m.playing {
+                let art_sz = 22.0;
+                let ax = x + 9.0;
+                let ay = cy - art_sz / 2.0;
+                if let Some(ref art) = m.art {
+                    draw_rounded_image(pm, art, ax * d, ay * d, art_sz * d, 5.0 * d);
+                } else {
+                    fill_rrect(pm, ax * d, ay * d, art_sz * d, art_sz * d, 5.0 * d, (self.accent.0, self.accent.1, self.accent.2, 200));
+                    draw_glyph(pm, (ax + art_sz / 2.0) * d, cy * d, '\u{E8D6}', 11.0 * d, (255, 255, 255));
+                }
+                // Equalizer bars on the right
+                draw_eq(pm, (x + w - 30.0) * d, cy * d, self.eq_phase, self.accent, d, 4);
+                // Song title in the middle
+                let tx = ax + art_sz + 8.0;
+                let max_tw = (w - art_sz - 56.0).max(40.0);
+                draw_text_mid(pm, tx * d, cy * d, &m.title, 12.0 * d, 600, (245, 247, 252), Some(max_tw * d));
+                return;
+            }
+        }
+
+        // Priority 3: Active Pomodoro timer
+        if self.pomo.running {
+            fill_circle(pm, (x + 16.0) * d, cy * d, 4.5 * d, (255, 120, 70, 255));
+            draw_text_mid(pm, (x + 28.0) * d, cy * d, t("Focus"), 12.0 * d, 500, (220, 225, 235), Some(70.0 * d));
+            let lbl = self.pomo.label();
+            let lw = measure_w(&lbl, 12.5 * d, 700);
+            draw_text_mid(pm, (x + w - 14.0) * d - lw, cy * d, &lbl, 12.5 * d, 700, (255, 165, 100), None);
+            return;
+        }
+
+        // Priority 4: Idle compact pill (clock + battery/status)
+        draw_text_mid(pm, (x + 15.0) * d, cy * d, &self.clock_text, 12.5 * d, 600, (242, 245, 250), None);
+        if let Some(pct) = self.battery_pct {
+            let col = if self.charging { (52, 211, 106) } else if pct <= 20 { (255, 85, 85) } else { (210, 215, 225) };
+            let txt = if self.charging { format!("⚡{pct}%") } else { format!("{pct}%") };
+            let tw = measure_w(&txt, 11.5 * d, 600);
+            draw_text_mid(pm, (x + w - 14.0) * d - tw, cy * d, &txt, 11.5 * d, 600, col, None);
+        } else {
+            let col = if !self.shelf.is_empty() { (100, 190, 255, 230) } else { (52, 211, 106, 210) };
+            fill_circle(pm, (x + w - 16.0) * d, cy * d, 3.8 * d, col);
+        }
+    }
+
+    fn draw_expanded(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
+        let d = self.dpi;
+
+        // Top tab bar (Music | Focus | Shelf) + Collapse button
+        let tab_y = y + 10.0;
+        let tab_h = 24.0;
+        let tabs = [
+            (ID_TAB_MEDIA, Tab::Media, t("Music")),
+            (ID_TAB_POMO, Tab::Pomodoro, t("Focus")),
+            (ID_TAB_SHELF, Tab::Shelf, t("Shelf")),
+        ];
+        let mut tx = x + 14.0;
+        for (id, tab, label) in tabs {
+            let tw = (measure_w(label, 11.5 * d, 600) / d + 20.0).max(56.0);
+            self.hits.push(Hit { id, x: tx, y: tab_y, w: tw, h: tab_h });
+            let active = self.tab == tab;
+            let hov = self.hover_id == Some(id);
+            let bg = if active {
+                (255, 255, 255, 42)
+            } else if hov {
+                (255, 255, 255, 22)
+            } else {
+                (255, 255, 255, 0)
+            };
+            if bg.3 > 0 {
+                fill_rrect(pm, tx * d, tab_y * d, tw * d, tab_h * d, 12.0 * d, bg);
+            }
+            let fg = if active { (255, 255, 255) } else { (175, 182, 196) };
+            let lw = measure_w(label, 11.5 * d, 600);
+            draw_text_mid(pm, (tx + tw / 2.0) * d - lw / 2.0, (tab_y + tab_h / 2.0) * d, label, 11.5 * d, 600, fg, None);
+            tx += tw + 6.0;
+        }
+
+        // Collapse button (top-right)
+        let cx = x + w - 34.0;
+        self.hits.push(Hit { id: ID_COLLAPSE, x: cx, y: tab_y, w: 24.0, h: 24.0 });
+        let chov = self.hover_id == Some(ID_COLLAPSE);
+        fill_rrect(pm, cx * d, tab_y * d, 24.0 * d, 24.0 * d, 12.0 * d, (255, 255, 255, if chov { 38 } else { 18 }));
+        draw_glyph(pm, (cx + 12.0) * d, (tab_y + 12.0) * d, '\u{E70E}', 10.5 * d, (210, 215, 225));
+
+        // Subtle divider
+        fill_rrect(pm, (x + 14.0) * d, (y + 40.0) * d, (w - 28.0) * d, 1.0 * d, 0.0, (255, 255, 255, 22));
+
+        let body_y = y + 48.0;
+        let body_h = h - 56.0;
+        match self.tab {
+            Tab::Media => self.draw_tab_media(pm, x + 16.0, body_y, w - 32.0, body_h),
+            Tab::Pomodoro => self.draw_tab_pomo(pm, x + 16.0, body_y, w - 32.0, body_h),
+            Tab::Shelf => self.draw_tab_shelf(pm, x + 16.0, body_y, w - 32.0, body_h),
+        }
+    }
+
+    fn draw_tab_media(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
+        let d = self.dpi;
+        let art_sz = 64.0;
+        let ay = y + (h - art_sz) / 2.0;
+
+        if let Some(ref m) = self.media {
+            if let Some(ref art) = m.art {
+                draw_rounded_image(pm, art, x * d, ay * d, art_sz * d, 12.0 * d);
+            } else {
+                fill_rrect(pm, x * d, ay * d, art_sz * d, art_sz * d, 12.0 * d, (self.accent.0, self.accent.1, self.accent.2, 160));
+                draw_glyph(pm, (x + art_sz / 2.0) * d, (ay + art_sz / 2.0) * d, '\u{E8D6}', 24.0 * d, (255, 255, 255));
+            }
+            let tx = x + art_sz + 14.0;
+            let tw = (w - art_sz - 16.0).max(100.0);
+            draw_text_mid(pm, tx * d, (ay + 14.0) * d, &m.title, 14.0 * d, 600, (248, 250, 255), Some((tw - 34.0) * d));
+            draw_text_mid(pm, tx * d, (ay + 33.0) * d, &m.artist, 11.5 * d, 400, (165, 173, 188), Some((tw - 10.0) * d));
+            if m.playing {
+                draw_eq(pm, (x + w - 26.0) * d, (ay + 14.0) * d, self.eq_phase, self.accent, d, 4);
+            }
+        } else {
+            fill_rrect(pm, x * d, ay * d, art_sz * d, art_sz * d, 12.0 * d, (255, 255, 255, 20));
+            draw_glyph(pm, (x + art_sz / 2.0) * d, (ay + art_sz / 2.0) * d, '\u{E8D6}', 22.0 * d, (140, 148, 162));
+            let tx = x + art_sz + 14.0;
+            draw_text_mid(pm, tx * d, (ay + 20.0) * d, t("Not Playing"), 14.0 * d, 600, (220, 225, 235), None);
+            draw_text_mid(pm, tx * d, (ay + 38.0) * d, &self.clock_text, 11.5 * d, 400, (140, 148, 162), None);
+        }
+
+        // Transport controls (Prev / Play-Pause / Next)
+        let playing = self.media.as_ref().is_some_and(|m| m.playing);
+        let btn_y = ay + 44.0;
+        let btn_sz = 30.0;
+        let bx0 = x + art_sz + 14.0;
+        let btns = [
+            (ID_MEDIA_PREV, '\u{E892}', bx0),
+            (ID_MEDIA_PLAY, if playing { '\u{E769}' } else { '\u{E768}' }, bx0 + 42.0),
+            (ID_MEDIA_NEXT, '\u{E893}', bx0 + 84.0),
+        ];
+        for (id, glyph, bx) in btns {
+            self.hits.push(Hit { id, x: bx, y: btn_y, w: btn_sz, h: btn_sz });
+            let primary = id == ID_MEDIA_PLAY;
+            let hov = self.hover_id == Some(id);
+            let bg = if primary {
+                (255, 255, 255, if hov { 245 } else { 220 })
+            } else {
+                (255, 255, 255, if hov { 45 } else { 22 })
+            };
+            fill_rrect(pm, bx * d, btn_y * d, btn_sz * d, btn_sz * d, 15.0 * d, bg);
+            let fg = if primary { (16, 18, 24) } else { (240, 244, 252) };
+            draw_glyph(pm, (bx + btn_sz / 2.0) * d, (btn_y + btn_sz / 2.0) * d, glyph, 12.5 * d, fg);
+        }
+    }
+
+    fn draw_tab_pomo(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, _h: f32) {
+        let d = self.dpi;
+        let lbl = self.pomo.label();
+        draw_text_mid(pm, x * d, (y + 24.0) * d, &lbl, 28.0 * d, 700, (250, 252, 255), None);
+
+        // Preset chips (5m / 15m / 25m) on the right
+        let presets = [(ID_POMO_5, 5u32, "5m"), (ID_POMO_15, 15, "15m"), (ID_POMO_25, 25, "25m")];
+        let mut px = x + w - 134.0;
+        for (id, mins, text) in presets {
+            let pw = 40.0;
+            let ph = 24.0;
+            let py = y + 12.0;
+            self.hits.push(Hit { id, x: px, y: py, w: pw, h: ph });
+            let active = self.pomo.total_secs == mins * 60;
+            let hov = self.hover_id == Some(id);
+            let bg = if active { (255, 130, 65, 210) } else if hov { (255, 255, 255, 38) } else { (255, 255, 255, 20) };
+            fill_rrect(pm, px * d, py * d, pw * d, ph * d, 12.0 * d, bg);
+            let tw = measure_w(text, 11.0 * d, 600);
+            draw_text_mid(pm, (px + pw / 2.0) * d - tw / 2.0, (py + ph / 2.0) * d, text, 11.0 * d, 600, (255, 255, 255), None);
+            px += pw + 6.0;
+        }
+
+        // Progress bar
+        let bar_y = y + 50.0;
+        fill_rrect(pm, x * d, bar_y * d, w * d, 5.0 * d, 2.5 * d, (255, 255, 255, 30));
+        let prog = self.pomo.progress();
+        if prog > 0.005 {
+            fill_rrect(pm, x * d, bar_y * d, (w * prog).max(5.0) * d, 5.0 * d, 2.5 * d, (255, 130, 65, 255));
+        }
+
+        // Start/Pause & Reset buttons
+        let by = y + 66.0;
+        let bh = 28.0;
+        let bw1 = 104.0;
+        self.hits.push(Hit { id: ID_POMO_TOGGLE, x, y: by, w: bw1, h: bh });
+        let h1 = self.hover_id == Some(ID_POMO_TOGGLE);
+        let bg1 = if self.pomo.running {
+            (255, 159, 10, if h1 { 255 } else { 225 })
+        } else {
+            (10, 132, 255, if h1 { 255 } else { 225 })
+        };
+        fill_rrect(pm, x * d, by * d, bw1 * d, bh * d, 14.0 * d, bg1);
+        let s1 = t(if self.pomo.running { "Pause" } else { "Start" });
+        let sw1 = measure_w(s1, 12.0 * d, 600);
+        draw_text_mid(pm, (x + bw1 / 2.0) * d - sw1 / 2.0, (by + bh / 2.0) * d, s1, 12.0 * d, 600, (255, 255, 255), None);
+
+        let rx = x + bw1 + 10.0;
+        let bw2 = 76.0;
+        self.hits.push(Hit { id: ID_POMO_RESET, x: rx, y: by, w: bw2, h: bh });
+        let h2 = self.hover_id == Some(ID_POMO_RESET);
+        fill_rrect(pm, rx * d, by * d, bw2 * d, bh * d, 14.0 * d, (255, 255, 255, if h2 { 45 } else { 24 }));
+        let s2 = t("Reset");
+        let sw2 = measure_w(s2, 12.0 * d, 600);
+        draw_text_mid(pm, (rx + bw2 / 2.0) * d - sw2 / 2.0, (by + bh / 2.0) * d, s2, 12.0 * d, 600, (235, 240, 248), None);
+    }
+
+    fn draw_tab_shelf(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
+        let d = self.dpi;
+        if self.shelf.is_empty() {
+            fill_rrect(pm, x * d, (y + 6.0) * d, w * d, (h - 14.0) * d, 12.0 * d, (255, 255, 255, 14));
+            let msg = t("Drop files here to stage");
+            let mw = measure_w(msg, 12.5 * d, 500);
+            draw_text_mid(pm, (x + w / 2.0) * d - mw / 2.0, (y + h / 2.0) * d, msg, 12.5 * d, 500, (165, 175, 190), None);
+            return;
+        }
+
+        // List up to 2 most recent filenames + count
+        for (i, path) in self.shelf.iter().rev().take(2).enumerate() {
+            let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+            let ry = y + 12.0 + i as f32 * 22.0;
+            draw_glyph(pm, (x + 8.0) * d, ry * d, '\u{E8A5}', 12.0 * d, (110, 190, 255));
+            draw_text_mid(pm, (x + 24.0) * d, ry * d, name, 12.0 * d, 500, (235, 240, 248), Some((w - 30.0) * d));
+        }
+        if self.shelf.len() > 2 {
+            let more = format!("+{} {}", self.shelf.len() - 2, t("more"));
+            draw_text_mid(pm, (x + 24.0) * d, (y + 52.0) * d, &more, 10.5 * d, 500, (145, 155, 170), None);
+        }
+
+        // Copy All & Clear buttons
+        let by = y + 66.0;
+        let bh = 28.0;
+        let bw1 = 116.0;
+        self.hits.push(Hit { id: ID_SHELF_COPY, x, y: by, w: bw1, h: bh });
+        let h1 = self.hover_id == Some(ID_SHELF_COPY);
+        let copied = self.shelf_copied_until.is_some();
+        let bg1 = if copied { (52, 199, 89, 235) } else { (10, 132, 255, if h1 { 255 } else { 225 }) };
+        fill_rrect(pm, x * d, by * d, bw1 * d, bh * d, 14.0 * d, bg1);
+        let s1 = t(if copied { "Copied!" } else { "Copy Files" });
+        let sw1 = measure_w(s1, 12.0 * d, 600);
+        draw_text_mid(pm, (x + bw1 / 2.0) * d - sw1 / 2.0, (by + bh / 2.0) * d, s1, 12.0 * d, 600, (255, 255, 255), None);
+
+        let rx = x + bw1 + 10.0;
+        let bw2 = 74.0;
+        self.hits.push(Hit { id: ID_SHELF_CLEAR, x: rx, y: by, w: bw2, h: bh });
+        let h2 = self.hover_id == Some(ID_SHELF_CLEAR);
+        fill_rrect(pm, rx * d, by * d, bw2 * d, bh * d, 14.0 * d, (255, 255, 255, if h2 { 45 } else { 24 }));
+        let s2 = t("Clear Shelf");
+        let sw2 = measure_w(s2, 12.0 * d, 600);
+        draw_text_mid(pm, (rx + bw2 / 2.0) * d - sw2 / 2.0, (by + bh / 2.0) * d, s2, 12.0 * d, 600, (235, 240, 248), None);
+    }
+}
+
+fn current_clock() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}", st.wHour, st.wMinute)
+}
+
+/// Place file paths onto the Windows clipboard as `CF_HDROP` so the user can Ctrl+V directly into apps.
+fn copy_files_to_clipboard(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0); // double null terminator
+
+    let header_sz = std::mem::size_of::<DROPFILES>();
+    let total_bytes = header_sz + wide.len() * 2;
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let df = ptr as *mut DROPFILES;
+        (*df).pFiles = header_sz as u32;
+        (*df).fWide = true.into();
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(header_sz), wide.len() * 2);
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_HDROP, HANDLE(hmem.0)).is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+// ------------------------------------------------------------------ drawing helpers
+
+fn notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w / 2.0).min(h);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y);
+    pb.line_to(x + w, y);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rrect(pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: (u8, u8, u8, u8)) {
+    if let Some(path) = gfx::rrect(x, y, w, h, r) {
+        let mut p = Paint::default();
+        p.anti_alias = true;
+        p.set_color(Color::from_rgba8(rgba.0, rgba.1, rgba.2, rgba.3));
+        pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn fill_circle(pm: &mut tiny_skia::PixmapMut, cx: f32, cy: f32, r: f32, rgba: (u8, u8, u8, u8)) {
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+        let mut p = Paint::default();
+        p.anti_alias = true;
+        p.set_color(Color::from_rgba8(rgba.0, rgba.1, rgba.2, rgba.3));
+        pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn draw_eq(pm: &mut tiny_skia::PixmapMut, x: f32, cy: f32, phase: f32, rgb: (u8, u8, u8), d: f32, bars: usize) {
+    let mut p = Paint::default();
+    p.anti_alias = true;
+    p.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 235));
+    let stroke = Stroke { width: 2.2 * d, line_cap: LineCap::Round, ..Default::default() };
+    for i in 0..bars {
+        let wave = ((phase + i as f32 * 1.45).sin() * 0.5 + 0.5) * 0.72 + 0.28;
+        let half_h = (6.5 * wave) * d;
+        let bx = x + i as f32 * 5.0 * d;
+        let mut pb = PathBuilder::new();
+        pb.move_to(bx, cy - half_h);
+        pb.line_to(bx, cy + half_h);
+        if let Some(path) = pb.finish() {
+            pm.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+fn draw_rounded_image(pm: &mut tiny_skia::PixmapMut, src: &Pixmap, x: f32, y: f32, sz: f32, r: f32) {
+    let mut mask = tiny_skia::Mask::new(pm.width(), pm.height());
+    if let Some(ref mut m) = mask {
+        if let Some(path) = gfx::rrect(x, y, sz, sz, r) {
+            m.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        }
+    }
+    let sx = sz / src.width().max(1) as f32;
+    let sy = sz / src.height().max(1) as f32;
+    let t = Transform::from_scale(sx, sy).post_translate(x, y);
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+    pm.draw_pixmap(0, 0, src.as_ref(), &paint, t, mask.as_ref());
+}
+
+fn measure_w(s: &str, px: f32, weight: i32) -> f32 {
+    let f = Font { face: gfx::ui_face(), px: px.round() as i32, weight };
+    gfx::measure(s, f).0 as f32
+}
+
+fn draw_text_mid(pm: &mut tiny_skia::PixmapMut, x: f32, cy: f32, s: &str, px: f32, weight: i32, rgb: (u8, u8, u8), max_w: Option<f32>) {
+    let f = Font { face: gfx::ui_face(), px: px.round() as i32, weight };
+    let shown = match max_w {
+        Some(mw) if mw > 8.0 => truncate_text(s, f, mw),
+        _ => s.to_string(),
+    };
+    if let Some(img) = gfx::text_ex(&shown, f, rgb) {
+        let ty = (cy - img.height() as f32 / 2.0).round() as i32;
+        gfx::blit_over(pm, &img, x.round() as i32, ty);
+    }
+}
+
+fn draw_glyph(pm: &mut tiny_skia::PixmapMut, cx: f32, cy: f32, ch: char, px: f32, rgb: (u8, u8, u8)) {
+    let s = ch.to_string();
+    let f = Font { face: "Segoe Fluent Icons", px: px.round() as i32, weight: 400 };
+    if let Some(img) = gfx::text_ex(&s, f, rgb) {
+        let gx = (cx - img.width() as f32 / 2.0).round() as i32;
+        let gy = (cy - img.height() as f32 / 2.0).round() as i32;
+        gfx::blit_over(pm, &img, gx, gy);
+    }
+}
+
+fn truncate_text(s: &str, f: Font, max_w: f32) -> String {
+    if (gfx::measure(s, f).0 as f32) <= max_w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push('…');
+        if (gfx::measure(&cand, f).0 as f32) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_converges_to_target() {
+        let mut s = Spring1D::new(172.0);
+        s.target = 388.0;
+        assert!(s.active());
+        for _ in 0..120 {
+            s.step(0.016, 290.0, 25.0);
+        }
+        assert!(!s.active());
+        assert!((s.value - 388.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn pomodoro_counts_down_and_completes() {
+        let mut p = Pomodoro::new(1);
+        assert_eq!(p.label(), "01:00");
+        p.toggle();
+        let t0 = p.last_tick.unwrap();
+        assert!(!p.tick(t0 + Duration::from_secs(30)));
+        assert_eq!(p.label(), "00:30");
+        assert!((p.progress() - 0.5).abs() < 0.01);
+        assert!(p.tick(t0 + Duration::from_secs(60)));
+        assert_eq!(p.label(), "00:00");
+        assert!(!p.running);
+    }
+
+    #[test]
+    fn dominant_accent_extracts_vivid_color() {
+        let mut pm = Pixmap::new(16, 16).unwrap();
+        pm.fill(Color::from_rgba8(220, 60, 140, 255));
+        let (r, g, b) = dominant_accent(&pm);
+        assert!(r > 200 && b > 120);
+        assert!(g < 100);
+    }
+}

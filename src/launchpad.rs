@@ -1,5 +1,6 @@
 //! Launchpad: every installed app (the shell's AppsFolder: Start menu shortcuts and packaged apps) in a
-//! searchable, paged grid. Type to filter, arrows and Enter to launch, right-click to keep one in the dock.
+//! searchable, categorized, paged grid. Type to filter, click category chips to narrow down, arrows and
+//! Enter to launch, right-click to keep one in the dock.
 //!
 //! The list and the icons are read on a worker thread and kept for the next open, so only the very first
 //! open waits; each open refreshes the list in the background for apps installed since.
@@ -19,6 +20,114 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT, WM_FLY_DATA};
 use crate::i18n::t;
+
+/// Smart bilingual app categories (shared by Launchpad and the Apps window).
+/// Order of chips shown in the UI: Social, Office, Developer, Media, Games, Utilities, Other.
+pub(crate) const CATS: [(&str, &[&str]); 7] = [
+    ("Social", &[
+        "微信", "wechat", "weixin", "企业微信", "wxwork", "qq", "tim", "飞书", "feishu", "lark",
+        "钉钉", "dingtalk", "腾讯会议", "wemeet", "telegram", "discord", "slack", "zoom", "teams",
+        "whatsapp", "skype", "messenger", "line", "signal", "viber", "instagram", "facebook",
+        "threads", "微博", "weibo", "小红书", "xiaohongshu", "phone link", "手机连接", "webex",
+        "kook", "oopz", "yy", "soul", "陌陌", "meet",
+    ]),
+    ("Office", &[
+        "word", "excel", "powerpoint", "outlook", "onenote", "office", "wps", "金山", "libreoffice",
+        "notion", "obsidian", "typora", "语雀", "yuque", "有道云", "印象笔记", "evernote", "xmind",
+        "幕布", "acrobat", "pdf", "福昕", "foxit", "cajviewer", "邮箱", "mail", "thunderbird",
+        "foxmail", "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "arc", "zen",
+        "夸克", "quark", "浏览器", "browser", "chatgpt", "claude", "copilot", "deepseek",
+        "豆包", "doubao", "kimi", "gemini", "通义", "文心", "元宝", "onedrive", "dropbox",
+        "百度网盘", "baidunetdisk", "阿里云盘", "夸克网盘", "115", "google drive", "icloud",
+        "1password", "bitwarden", "keepass", "todoist", "trello", "to do", "todo", "sticky",
+        "便笺", "日历", "calendar", "记事本", "notepad", "翻译", "translate", "词典", "dictionary",
+        "kindle", "微信读书", "weread", "books", "reader", "access", "publisher", "project",
+        "visio", "bank", "finance", "money", "wallet", "同花顺", "东方财富", "雪球", "富途",
+    ]),
+    ("Developer", &[
+        "vscode", "visual studio", "cursor", "windsurf", "trae", "antigravity", "zed", "kiro",
+        "pycharm", "intellij", "webstorm", "clion", "goland", "rider", "datagrip", "jetbrains",
+        "android studio", "sublime", "notepad++", "neovim", "vim", "emacs", "hbuilder", "微信开发者",
+        "git", "github", "sourcetree", "fork", "docker", "terminal", "终端", "powershell", "wsl",
+        "ubuntu", "debian", "kali", "command prompt", "python", "node", "rust", "java", "anaconda",
+        "jupyter", "postman", "apifox", "insomnia", "navicat", "dbeaver", "mysql", "postgres",
+        "redis", "mongodb", "sqlite", "xshell", "mobaxterm", "finalshell", "tabby", "termius",
+        "putty", "winscp", "filezilla", "wireshark", "fiddler", "charles", "reqable", "ghidra",
+        "ida", "x64dbg", "ollama", "lm studio", "comfyui", "unity", "unreal", "godot", "cmake",
+        "clash", "mihomo", "v2ray", "sing-box", "flclash", "workbuddy", "codex", "claude code",
+        "开发者", "developer", "sdk",
+    ]),
+    ("Media", &[
+        "音乐", "music", "网易云", "cloudmusic", "qqmusic", "酷狗", "kugou", "酷我", "kuwo",
+        "汽水音乐", "spotify", "apple music", "itunes", "deezer", "tidal", "foobar", "lx music",
+        "bilibili", "哔哩", "抖音", "douyin", "快手", "kuaishou", "爱奇艺", "iqiyi", "腾讯视频",
+        "qqlive", "优酷", "youku", "芒果", "youtube", "netflix", "prime video", "disney", "twitch",
+        "potplayer", "vlc", "mpv", "plex", "kodi", "jellyfin", "stremio", "media player", "电影",
+        "影视", "视频", "podcast", "radio", "剪映", "jianying", "capcut", "premiere", "after effects",
+        "photoshop", "illustrator", "lightroom", "davinci", "resolve", "blender", "figma", "canva",
+        "gimp", "krita", "inkscape", "obs", "audacity", "audition", "fl studio", "ableton", "reaper",
+        "affinity", "clipchamp", "handbrake", "media encoder", "画图", "paint", "照片", "photos",
+        "照相机", "camera", "录音", "sound recorder", "voice recorder", "美图", "醒图", "sketch",
+        "cinema", "3d", "pr", "ae", "ps",
+    ]),
+    ("Games", &[
+        "steam", "epic games", "epic", "wegame", "riot", "valorant", "league of legends", "英雄联盟",
+        "battle.net", "战网", "ubisoft", "ea app", "origin", "gog", "playnite", "xbox", "minecraft",
+        "roblox", "原神", "genshin", "星穹铁道", "崩坏", "honkai", "鸣潮", "wuthering", "绝区零",
+        "zenless", "黑神话", "black myth", "永劫无间", "naraka", "cs2", "dota", "apex", "overwatch",
+        "uu加速", "雷神加速", "奇游", "迅游", "biubiu", "小黑盒", "heybox", "rockstar", "nexus mods",
+        "retroarch", "emulator", "模拟器", "mumu", "雷电", "bluestacks", "yuzu", "ryujinx", "dolphin",
+        "pcsx", "solitaire", "游戏", "game",
+    ]),
+    ("Utilities", &[
+        "settings", "设置", "control panel", "控制面板", "explorer", "文件资源管理器", "task manager",
+        "任务管理器", "calculator", "计算器", "snipping", "截图", "snipaste", "pixpin", "clock", "时钟",
+        "microsoft store", "应用商店", "天气", "weather", "地图", "maps", "新闻", "news",
+        "7-zip", "winrar", "bandizip", "压缩", "everything", "powertoys", "quicker", "utools",
+        "listary", "迅雷", "thunder", "idm", "motrix", "qbittorrent", "aria2", "localsend",
+        "teamviewer", "anydesk", "todesk", "向日葵", "sunlogin", "parsec", "moonlight", "rustdesk",
+        "tailscale", "wireguard", "vpn", "cpu-z", "gpu-z", "hwinfo", "afterburner", "aida64",
+        "crystaldisk", "图吧工具箱", "鲁大师", "rufus", "ventoy", "wiztree", "spacesniffer",
+        "geek", "hibit", "dism++", "ccleaner", "macdock", "搜狗", "sogou", "输入法", "电脑管家",
+        "火绒", "huorong", "360", "security", "安全中心", "nvidia", "amd", "intel", "logitech",
+        "razer", "corsair", "asus", "armoury", "msi", "bluetooth", "蓝牙", "print", "打印",
+        "scan", "扫描",
+    ]),
+    ("Other", &[]),
+];
+
+pub(crate) const CAT_OTHER: usize = CATS.len() - 1;
+
+/// Classify an app into one of `CATS` by matching both its display name and its shell spec/AppID.
+pub(crate) fn classify(name: &str, spec: &str) -> usize {
+    let n = name.to_lowercase();
+    let s = spec.to_lowercase();
+    // Whole-word matching for short ASCII tokens (<= 4 bytes, e.g. "qq", "git", "arc", "obs", "ps")
+    // so "Activity" doesn't match "tv" and "Map" doesn't match "ps".
+    let n_words: Vec<&str> = n
+        .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '-' && c != '.')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let s_words: Vec<&str> = s
+        .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '-' && c != '.')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |k: &str| {
+        if k.is_ascii() && k.len() <= 4 && !k.contains(' ') {
+            n_words.contains(&k) || s_words.contains(&k)
+        } else {
+            n.contains(k) || s.contains(k)
+        }
+    };
+    // Match most-specific groups first:
+    // Developer (2) -> Games (4) -> Social (0) -> Media (3) -> Office (1) -> Utilities (5)
+    for &c in &[2usize, 4, 0, 3, 1, 5] {
+        if CATS[c].1.iter().any(|k| has(k)) {
+            return c;
+        }
+    }
+    CAT_OTHER
+}
 
 #[derive(Clone)]
 pub(crate) struct App {
@@ -45,10 +154,19 @@ impl App {
 
 pub(crate) static CATALOG: Mutex<Vec<App>> = Mutex::new(Vec::new());
 static LOADING: AtomicBool = AtomicBool::new(false);
+static HIDE_TOOLS: AtomicBool = AtomicBool::new(true);
 /// the open panel's window, which the worker tells about new data (0 = none)
 pub(crate) static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
 pub(crate) const ICON_PX: u32 = 96;
+
+/// Update whether system micro-tools & CLI clutter are hidden from Launchpad/Apps, and refresh the catalog.
+pub(crate) fn set_hide_tools(hide: bool) {
+    let prev = HIDE_TOOLS.swap(hide, Ordering::AcqRel);
+    if prev != hide {
+        refresh();
+    }
+}
 
 /// How well an app name matches a search (lower case), best first: the name starts with it (0), a word in it
 /// does (1), its initials do ("vsc" for Visual Studio Code, "ps" for PowerShell) (2), it is anywhere in the name
@@ -140,12 +258,95 @@ pub(crate) fn notify() {
     }
 }
 
-/// Not apps: the uninstallers, read-mes and web links that installers drop into the Start menu.
-fn junk(name: &str, id: &str) -> bool {
+/// Not apps: uninstallers, read-mes, web links, manuals and updaters that installers drop into the Start menu.
+pub(crate) fn junk(name: &str, id: &str) -> bool {
     let n = name.to_lowercase();
     let id = id.to_lowercase();
-    const WORDS: [&str; 9] = ["uninstall", "readme", "read me", "release notes", "documentation", "help file", "website", "license", "changelog"];
-    WORDS.iter().any(|w| n.contains(w)) || id.starts_with("http:") || id.starts_with("https:") || id.ends_with(".url") || id.ends_with(".txt") || id.ends_with(".pdf") || id.ends_with(".chm") || id.ends_with(".html")
+    const WORDS: &[&str] = &[
+        "uninstall", "卸载", "readme", "read me", "自述", "release notes", "发行说明", "更新日志",
+        "documentation", "help file", "帮助文档", "使用说明", "website", "官方网站", "官网",
+        "license", "许可证", "用户协议", "changelog", "manual", "faqs", "crash report",
+        "bug report", "错误报告", "修复工具", "升级程序", "驱动安装", "check for updates",
+    ];
+    WORDS.iter().any(|w| n.contains(w))
+        || id.starts_with("http:")
+        || id.starts_with("https:")
+        || id.ends_with(".url")
+        || id.ends_with(".txt")
+        || id.ends_with(".pdf")
+        || id.ends_with(".chm")
+        || id.ends_with(".html")
+        || id.ends_with(".htm")
+        || id.ends_with(".rtf")
+        || id.ends_with(".md")
+}
+
+/// System administrative micro-tools, accessibility utilities, and developer CLI sub-shortcuts that clutter
+/// the Start menu and Launchpad (hidden when `LaunchpadHideTools` is enabled).
+pub(crate) fn is_clutter_tool(name: &str, id: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    let id = id.to_lowercase();
+
+    // Always keep everyday core apps
+    const KEEP: &[&str] = &[
+        "macdock", "calculator", "计算器", "notepad", "记事本", "paint", "画图", "photos", "照片",
+        "snipping", "截图", "terminal", "终端", "explorer", "文件资源管理器", "settings", "设置",
+        "clock", "时钟", "camera", "照相机", "calendar", "日历", "weather", "天气",
+        "microsoft store", "应用商店", "task manager", "任务管理器",
+    ];
+    if KEEP.iter().any(|k| n == *k || (k.len() >= 6 && n.contains(k))) && !n.contains("legacy") {
+        // Don't accidentally keep "Windows PowerShell ISE" or "Visual Studio Installer"
+        if !n.contains("installer") && !n.contains("command prompt") && !n.contains("ise") {
+            return false;
+        }
+    }
+
+    // Exact-match noisy single-word Windows admin entries
+    const EXACT: &[&str] = &[
+        "services", "服务", "tips", "提示", "get help", "获取帮助", "get started", "入门",
+        "run", "运行", "wordpad", "写字板", "cortana", "narrator", "讲述人", "magnifier", "放大镜",
+        "defragment", "charmap", "msconfig", "regedit",
+    ];
+    if EXACT.contains(&n.as_str()) {
+        return true;
+    }
+
+    // Substring matches for Windows admin/legacy micro-tools & dev runtime sub-shortcuts
+    const CLUTTER: &[&str] = &[
+        // Windows admin & diagnostic micro-tools
+        "odbc", "iscsi", "component services", "组件服务", "event viewer", "事件查看器",
+        "performance monitor", "性能监视器", "resource monitor", "资源监视器",
+        "registry editor", "注册表编辑器", "task scheduler", "任务计划程序",
+        "memory diagnostic", "内存诊断", "system configuration", "系统配置",
+        "system information", "系统信息", "character map", "字符映射表",
+        "steps recorder", "步骤记录器", "disk cleanup", "磁盘清理",
+        "defragment", "碎片整理", "优化驱动器", "computer management", "计算机管理",
+        "local security policy", "本地安全策略", "firewall with advanced", "高级安全",
+        "print management", "打印管理", "recovery drive", "恢复驱动器",
+        "windows tools", "windows 工具", "windows backup", "windows 备份",
+        "quick assist", "快速助手", "live captions", "实时字幕", "voice access", "语音访问",
+        "on-screen keyboard", "屏幕键盘", "speech recognition", "语音识别",
+        "remote desktop connection", "远程桌面连接", "windows fax", "windows 传真",
+        "media player legacy", "internet explorer", "mixed reality", "feedback hub", "反馈中心",
+        "sync center", "同步中心", "mobility center", "移动中心", "private character", "造字程序",
+        "powershell ise", "xps viewer", "3d viewer", "windows powershell (x86)",
+        // Developer runtime sub-shortcuts that flood Start Menu
+        "idle (python", "python manuals", "module docs", "git bash", "git cmd", "git gui",
+        "git release", "developer command prompt", "developer powershell",
+        "x64 native tools", "x86 native tools", "x64_x86 cross tools", "x86_x64 cross tools",
+        "node.js command prompt", "anaconda prompt", "anaconda powershell",
+        "visual studio installer", "blend for visual studio", "qt linguist", "qt assistant",
+        "qt designer", "cmake-gui", "vcredist", "directx", "physx", "openal",
+        // Background helpers & updaters
+        "setup wizard", "configuration utility", "diagnostic tool", "诊断工具",
+        "update manager", "auto updater", "telemetry",
+    ];
+    CLUTTER.iter().any(|w| n.contains(w))
+        || id.contains("microsoft.windowsfeedbackhub")
+        || id.contains("microsoft.gethelp")
+        || id.contains("microsoft.getstarted")
+        || id.contains("microsoft.windows.narratorquickstart")
+        || id.contains("microsoft.people")
 }
 
 unsafe fn shell_name(it: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
@@ -156,6 +357,7 @@ unsafe fn shell_name(it: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) ->
 }
 
 fn enumerate() -> Vec<(String, String)> {
+    let hide_tools = HIDE_TOOLS.load(Ordering::Relaxed);
     let mut out = Vec::new();
     out.push(("MacDock Settings".to_string(), "macdock:settings".to_string()));
     unsafe {
@@ -169,7 +371,7 @@ fn enumerate() -> Vec<(String, String)> {
             }
             let Some(it) = one[0].take() else { break };
             let (Some(name), Some(id)) = (shell_name(&it, SIGDN_NORMALDISPLAY), shell_name(&it, SIGDN_PARENTRELATIVEPARSING)) else { continue };
-            if !junk(&name, &id) {
+            if !junk(&name, &id) && (!hide_tools || !is_clutter_tool(&name, &id)) {
                 out.push((name, format!("shell:AppsFolder\\{id}")));
             }
         }
@@ -239,15 +441,24 @@ const ROWS: usize = 5;
 const PER_PAGE: usize = COLS * ROWS;
 const SEARCH_W: f32 = 240.0;
 const SEARCH_H: f32 = 30.0;
+const CHIP_Y: f32 = 76.0;
+const CHIP_H: f32 = 26.0;
 const ID_APP: u32 = 1; // ids 1..=PER_PAGE: the cells of the page shown
-const ID_DOT: u32 = 100; // 100.. the page dots
+const ID_CAT_ALL: u32 = 70; // "All" category chip
+const ID_CAT: u32 = 71; // 71..89: category chips
 const ID_SEARCH: u32 = 90; // the search field: a click there must not count as the background
 const ID_SETTINGS: u32 = 95; // the settings button
+const ID_DOT: u32 = 100; // 100.. the page dots
 
 pub struct Launchpad {
     apps: Vec<App>,
+    cat_of: Vec<usize>,
+    /// categories that currently have at least one app
+    cats: Vec<usize>,
+    /// selected category index into `CATS`, or None for "All"
+    cat: Option<usize>,
     query: String,
-    /// indices into `apps` that match the query, in display order
+    /// indices into `apps` that match the query/category, in display order
     shown: Vec<usize>,
     page: usize,
     /// keyboard selection, an index into `shown`
@@ -296,22 +507,33 @@ impl Launchpad {
 
     fn empty(apps: Vec<App>, motion: bool) -> Launchpad {
         Launchpad {
-            apps, query: String::new(), shown: Vec::new(), page: 0, sel: 0, wheel: 0, pos: 0.0, swipe: None,
-            screen: (1536.0, 864.0), last_tick: None, motion, focus: false, focus_t: 0.0,
-            blink: std::time::Instant::now(), changed: None,
+            apps, cat_of: Vec::new(), cats: Vec::new(), cat: None, query: String::new(), shown: Vec::new(),
+            page: 0, sel: 0, wheel: 0, pos: 0.0, swipe: None, screen: (1536.0, 864.0), last_tick: None,
+            motion, focus: false, focus_t: 0.0, blink: std::time::Instant::now(), changed: None,
         }
     }
 
     fn pick_up(&mut self) {
         self.apps = CATALOG.lock().map(|c| c.clone()).unwrap_or_default();
+        self.sort_out();
+    }
+
+    fn sort_out(&mut self) {
+        self.cat_of = self.apps.iter().map(|a| classify(&a.name, &a.spec)).collect();
+        self.cats = (0..CATS.len()).filter(|c| self.cat_of.contains(c)).collect();
+        if self.cat.is_some_and(|c| !self.cats.contains(&c)) {
+            self.cat = None;
+        }
         self.filter();
     }
 
     fn filter(&mut self) {
+        if self.cat_of.len() != self.apps.len() {
+            self.cat_of = self.apps.iter().map(|a| classify(&a.name, &a.spec)).collect();
+            self.cats = (0..CATS.len()).filter(|c| self.cat_of.contains(c)).collect();
+        }
         let q = self.query.trim().to_lowercase();
-        if q.is_empty() {
-            self.shown = (0..self.apps.len()).collect();
-        } else {
+        if !q.is_empty() {
             // names starting with the query first, then words starting with it, then anywhere in the name
             let mut hits: Vec<(u8, usize)> = self
                 .apps
@@ -321,12 +543,30 @@ impl Launchpad {
                 .collect();
             hits.sort();
             self.shown = hits.into_iter().map(|h| h.1).collect();
+        } else if let Some(c) = self.cat {
+            self.shown = (0..self.apps.len()).filter(|&i| self.cat_of[i] == c).collect();
+        } else {
+            self.shown = (0..self.apps.len()).collect();
         }
         let pages = self.pages();
         self.page = self.page.min(pages - 1);
         self.sel = self.sel.min(self.shown.len().saturating_sub(1));
         self.pos = self.page as f32;
         self.swipe = None;
+    }
+
+    fn set_cat(&mut self, cat: Option<usize>) {
+        if self.cat == cat && self.query.is_empty() {
+            return;
+        }
+        self.cat = cat;
+        self.query.clear();
+        if self.motion {
+            self.changed = Some(std::time::Instant::now());
+        }
+        self.page = 0;
+        self.sel = 0;
+        self.filter();
     }
 
     fn pages(&self) -> usize {
@@ -451,11 +691,50 @@ impl Launchpad {
         let (w, h) = self.screen;
         let gw = (w * 0.74).min(1240.0);
         let cell_w = gw / COLS as f32;
-        let top = 96.0;
+        let top = if self.cats.len() > 1 { 116.0 } else { 96.0 };
         let grid_h = (h - top - 96.0).max(300.0);
         let cell_h = grid_h / ROWS as f32;
         let icon = (cell_w * 0.5).min(cell_h * 0.62).clamp(48.0, 104.0);
         ((w - gw) / 2.0, top, cell_w, cell_h, icon)
+    }
+
+    /// Category filter pills centred under the search box.
+    fn draw_categories(&self, ui: &mut Ui) {
+        if self.cats.len() <= 1 {
+            return;
+        }
+        let w = self.screen.0;
+        let gap = 8.0;
+        let mut items: Vec<(u32, &str, bool)> = Vec::with_capacity(self.cats.len() + 1);
+        items.push((ID_CAT_ALL, t("All"), self.cat.is_none() && self.query.is_empty()));
+        for &c in &self.cats {
+            items.push((ID_CAT + c as u32, t(CATS[c].0), self.cat == Some(c) && self.query.is_empty()));
+        }
+        let widths: Vec<f32> = items.iter().map(|(_, label, _)| ui.text_w(label, 12.5, 500) + 22.0).collect();
+        let total: f32 = widths.iter().sum::<f32>() + gap * (items.len().saturating_sub(1)) as f32;
+        let mut x = ((w - total) / 2.0).max(20.0);
+        for (i, &(id, label, active)) in items.iter().enumerate() {
+            let cw = widths[i];
+            if x + cw > w - 20.0 {
+                break;
+            }
+            let hov = ui.hit(id, x, CHIP_Y, cw, CHIP_H);
+            let pressed = ui.pressed == Some(id);
+            let bg = if active {
+                (ACCENT.0, ACCENT.1, ACCENT.2, 0xD8)
+            } else if pressed {
+                white(0x40)
+            } else if hov {
+                white(0x2E)
+            } else {
+                white(0x1A)
+            };
+            ui.fill(x, CHIP_Y, cw, CHIP_H, CHIP_H / 2.0, bg);
+            ui.outline(x, CHIP_Y, cw, CHIP_H, CHIP_H / 2.0, 1.0, white(if active { 0x66 } else if hov { 0x42 } else { 0x24 }));
+            let tw = ui.text_w(label, 12.5, 500);
+            ui.text_mid(x + (cw - tw) / 2.0, CHIP_Y + CHIP_H / 2.0, label, 12.5, 500, white(if active { 0xFF } else { 0xE6 }), 0.0);
+            x += cw + gap;
+        }
     }
 
     /// One page of icons, shifted `dx` DIPs sideways; only the page shown gets clickable spots.
@@ -512,6 +791,9 @@ impl Content for Launchpad {
     fn escape(&mut self) -> Cmd {
         if !self.query.is_empty() {
             self.set_query(String::new());
+            Cmd::None
+        } else if self.cat.is_some() {
+            self.set_cat(None);
             Cmd::None
         } else if self.focus {
             self.focus = false;
@@ -608,6 +890,9 @@ impl Content for Launchpad {
         ui.outline(btn_x, btn_y, btn_sz, btn_sz, btn_sz / 2.0, 1.0, white(if hov_set { 0x3F } else { 0x24 }));
         ui.glyph(btn_x + btn_sz / 2.0, btn_y + btn_sz / 2.0, '\u{E713}', 13.0, white(if hov_set { 0xFF } else { 0xD0 }));
 
+        // Category pills bar
+        self.draw_categories(ui);
+
         let (_, top, _, cell_h, _) = self.grid();
         let grid_h = cell_h * ROWS as f32;
         if self.shown.is_empty() {
@@ -653,6 +938,17 @@ impl Content for Launchpad {
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
         if id == ID_SETTINGS {
             return Cmd::Settings;
+        }
+        if id == ID_CAT_ALL {
+            self.set_cat(None);
+            return Cmd::None;
+        }
+        if (ID_CAT..ID_SEARCH).contains(&id) {
+            let c = (id - ID_CAT) as usize;
+            if c < CATS.len() {
+                self.set_cat(if self.cat == Some(c) { None } else { Some(c) });
+            }
+            return Cmd::None;
         }
         if id >= ID_DOT {
             self.go((id - ID_DOT) as usize);
@@ -758,7 +1054,7 @@ mod tests {
     fn pad(names: &[&str]) -> Launchpad {
         let apps = names.iter().map(|n| App { name: n.to_string(), spec: format!("shell:AppsFolder\\{n}"), icon: None }).collect();
         let mut l = Launchpad::empty(apps, false);
-        l.filter();
+        l.sort_out();
         l
     }
 
@@ -778,7 +1074,7 @@ mod tests {
             App { name: "MacDock Settings".into(), spec: "macdock:settings".into(), icon: None },
             App { name: "Calculator".into(), spec: "shell:AppsFolder\\calc".into(), icon: None },
         ], false);
-        l.filter();
+        l.sort_out();
 
         // 1. Click settings button directly
         assert!(matches!(l.click(ID_SETTINGS, 0.0), Cmd::Settings));
@@ -812,11 +1108,53 @@ mod tests {
     }
 
     #[test]
-    fn junk_is_skipped() {
+    fn junk_and_clutter_tools_are_skipped() {
         assert!(junk("Uninstall Foo", "x"));
+        assert!(junk("卸载微信", "x"));
         assert!(junk("Foo website", "x"));
         assert!(junk("Foo", "https://foo"));
         assert!(!junk("Visual Studio Code", "Microsoft.VisualStudioCode"));
+
+        // System micro-tools & dev CLI sub-shortcuts are filtered out
+        assert!(is_clutter_tool("ODBC Data Sources (64-bit)", "x"));
+        assert!(is_clutter_tool("Event Viewer", "x"));
+        assert!(is_clutter_tool("事件查看器", "x"));
+        assert!(is_clutter_tool("Git Bash", "x"));
+        assert!(is_clutter_tool("IDLE (Python 3.12 64-bit)", "x"));
+        assert!(is_clutter_tool("Developer Command Prompt for VS 2022", "x"));
+        assert!(is_clutter_tool("Character Map", "x"));
+
+        // Everyday apps are preserved
+        assert!(!is_clutter_tool("Calculator", "x"));
+        assert!(!is_clutter_tool("计算器", "x"));
+        assert!(!is_clutter_tool("Visual Studio Code", "Microsoft.VisualStudioCode"));
+        assert!(!is_clutter_tool("微信", "Tencent.WeChat"));
+        assert!(!is_clutter_tool("Windows Terminal", "Microsoft.WindowsTerminal"));
+    }
+
+    #[test]
+    fn bilingual_classification_and_category_chips() {
+        assert_eq!(CATS[classify("微信", "Tencent.WeChat")].0, "Social");
+        assert_eq!(CATS[classify("飞书", "Lark")].0, "Social");
+        assert_eq!(CATS[classify("WPS Office", "wps")].0, "Office");
+        assert_eq!(CATS[classify("豆包", "doubao")].0, "Office");
+        assert_eq!(CATS[classify("Visual Studio Code", "vscode")].0, "Developer");
+        assert_eq!(CATS[classify("网易云音乐", "cloudmusic")].0, "Media");
+        assert_eq!(CATS[classify("剪映专业版", "jianying")].0, "Media");
+        assert_eq!(CATS[classify("原神", "genshin")].0, "Games");
+        assert_eq!(CATS[classify("Snipaste", "snipaste")].0, "Utilities");
+        assert_eq!(CATS[classify("Activity Tracker", "unknown")].0, "Other");
+
+        let mut l = pad(&["微信", "Visual Studio Code", "Steam", "网易云音乐"]);
+        assert_eq!(l.shown.len(), 4);
+        // Click Social chip (index 0)
+        l.click(ID_CAT + 0, 0.0);
+        assert_eq!(l.shown.len(), 1);
+        assert_eq!(l.apps[l.shown[0]].name, "微信");
+        // Escape clears category first
+        assert!(matches!(l.escape(), Cmd::None));
+        assert_eq!(l.cat, None);
+        assert_eq!(l.shown.len(), 4);
     }
 
     #[test]
@@ -910,7 +1248,7 @@ mod tests {
             .collect();
         assert!(apps.len() > 10, "only {} apps", apps.len());
         let mut l = Launchpad::empty(apps, false);
-        l.filter();
+        l.sort_out();
         let (w, h, px) = crate::flyout::snapshot_stage(&mut l, 1536.0, 864.0, 1.25);
         let path = format!(r"{}\target\launchpad.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, w, h, &px));

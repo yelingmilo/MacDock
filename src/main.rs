@@ -29,6 +29,7 @@ mod fly_wifi;
 mod flyout;
 mod genie;
 mod i18n;
+mod island;
 mod genie_gpu;
 mod gfx;
 mod menu;
@@ -80,6 +81,7 @@ pub enum Ev {
     Settings(fly_settings::Change),
     /// Alt+Space
     Spotlight,
+    Island(island::IslandEv),
 }
 
 thread_local! {
@@ -98,6 +100,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
         Ev::Spotlight => 9,
+        Ev::Island(_) => 10,
     }
 }
 
@@ -138,6 +141,7 @@ struct App {
     wallpaper: wallpaper::Slideshow,
     genie: Option<genie::Genie>,
     bar: Option<menubar::MenuBar>,
+    island: Option<island::Island>,
     /// the menu bar on every other screen; they draw the state the main bar sampled
     secondary_bars: Vec<menubar::MenuBar>,
     fly: Option<flyout::Flyout>,
@@ -160,6 +164,7 @@ impl App {
             || self.genie.as_ref().is_some_and(|g| g.busy())
             || self.fly.as_ref().is_some_and(|f| f.animating())
             || self.win.as_ref().is_some_and(|f| f.animating())
+            || self.island.as_ref().is_some_and(|i| i.awake())
     }
 
     /// The dock icon a window belongs to, in screen pixels.
@@ -185,6 +190,9 @@ impl App {
                 }
                 if let Some(b) = self.bar.as_ref() {
                     let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, 0, 0, 0, 0, f);
+                }
+                if let Some(isl) = self.island.as_ref() {
+                    let _ = SetWindowPos(isl.hwnd, HWND_TOPMOST, 0, 0, 0, 0, f);
                 }
                 for b in &self.secondary_bars {
                     let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, 0, 0, 0, 0, f);
@@ -241,6 +249,9 @@ impl App {
             widgets::pause(on);
             if let Some(b) = self.bar.as_mut() {
                 b.set_hidden(on);
+            }
+            if let Some(isl) = self.island.as_mut() {
+                isl.set_hidden(on);
             }
             if on && self.genie.is_none() {
                 // Genie's pause(true) already drops the device; without Genie, only ask the driver to
@@ -548,6 +559,31 @@ impl App {
                     Key::ReduceMotion => {
                         let v = c.reduce_motion;
                         self.for_each_bar(|b| b.set_reduce_motion(v));
+                        if let Some(isl) = self.island.as_mut() {
+                            isl.update_settings(&c.island_style, c.menu_bar, c.reduce_motion);
+                        }
+                    }
+                    Key::LaunchpadHideTools => {
+                        launchpad::set_hide_tools(c.launchpad_hide_tools);
+                    }
+                    Key::DynamicIsland => {
+                        if c.dynamic_island && self.island.is_none() {
+                            let mut isl = island::Island::new(island::create_window(), c.island_style.clone(), c.menu_bar, c.reduce_motion);
+                            isl.start();
+                            if self.fullscreen {
+                                isl.set_hidden(true);
+                            }
+                            self.island = Some(isl);
+                        } else if !c.dynamic_island {
+                            if let Some(mut isl) = self.island.take() {
+                                isl.shutdown();
+                            }
+                        }
+                    }
+                    Key::IslandStyle => {
+                        if let Some(isl) = self.island.as_mut() {
+                            isl.update_settings(&c.island_style, c.menu_bar, c.reduce_motion);
+                        }
                     }
                     Key::BatteryPct | Key::AiUsage | Key::TrayIcons => {
                         let (o, on) = match k {
@@ -605,6 +641,9 @@ impl App {
             self.secondary.push(dock);
         }
         self.reconcile_bars();
+        if let Some(isl) = self.island.as_mut() {
+            isl.display_changed();
+        }
     }
 
     // Propagate a saved change before another screen handles input and saves its copy.
@@ -687,6 +726,11 @@ impl App {
                 if let Some(a) = action { return self.act(a, source); }
             }
             Ev::Foreground(h) => {
+                if let Some(isl) = self.island.as_mut() {
+                    if isl.hwnd.0 as isize != h {
+                        isl.collapse_if_expanded();
+                    }
+                }
                 for d in &mut self.secondary { d.on_foreground(HWND(h as *mut _)); }
                 self.keep_over_desktop(HWND(h as *mut _));
                 self.dock.on_foreground(HWND(h as *mut _));
@@ -780,6 +824,11 @@ impl App {
                     g.handle(ge);
                 }
             }
+            Ev::Island(ie) => {
+                if let Some(isl) = self.island.as_mut() {
+                    isl.handle(ie);
+                }
+            }
         }
         self.sync_config(self.dock.hwnd, true);
         true
@@ -808,7 +857,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, secondary_bars: Vec::new(), fly: None, fly_bar: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: None, wallpaper: wallpaper::Slideshow::new(), started: [false; 4] };
+            genie: None, bar: None, island: None, secondary_bars: Vec::new(), fly: None, fly_bar: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: None, wallpaper: wallpaper::Slideshow::new(), started: [false; 4] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -989,6 +1038,7 @@ fn main() {
     let cfg = Config::load();
     i18n::set(&cfg.language);
     gfx::set_interface_font(&cfg.interface_font);
+    launchpad::set_hide_tools(cfg.launchpad_hide_tools);
     if low_integrity() {
         // Explorer refuses AppBars from a low-integrity process and %APPDATA% is read-only to it: this happens
         // when the exe sits in a folder with a Low Mandatory Label (e.g. a sandboxed build folder)
@@ -1023,6 +1073,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         b.set_reduce_motion(cfg.reduce_motion);
         b
     });
+    let island = cfg.dynamic_island.then(|| {
+        island::Island::new(island::create_window(), cfg.island_style.clone(), cfg.menu_bar, cfg.reduce_motion)
+    });
     if cfg.menu_bar && cfg.ai_usage {
         ai_usage::start(cfg.claude_limit_5h, cfg.claude_usage_oauth, || {});
     }
@@ -1031,13 +1084,16 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
     // read before `cfg` moves into the dock: the TaskbarCreated handler below still needs it
     let hide_taskbar = cfg.hide_taskbar;
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, secondary_bars: Vec::new(), fly: None, fly_bar: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), wallpaper: wallpaper::Slideshow::new(), started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, island, secondary_bars: Vec::new(), fly: None, fly_bar: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), wallpaper: wallpaper::Slideshow::new(), started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
     }
     if let Some(b) = app.bar.as_mut() {
         b.start(); // reserve the top strip before the dock measures the work area
+    }
+    if let Some(isl) = app.island.as_mut() {
+        isl.start();
     }
     app.dock.start();
     app.reconcile_displays(); // the other screens' docks and menu bars, drawn from the main bar's sampling
@@ -1130,6 +1186,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                         f.anim_tick();
                     }
                 }
+                if let Some(isl) = app.island.as_mut() {
+                    if isl.awake() {
+                        isl.frame();
+                    }
+                }
                 let t1 = std::time::Instant::now();
                 hang::mark(hang::GENIE, 0, 0);
                 if let Some(g) = app.genie.as_mut() {
@@ -1146,6 +1207,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         }
         if let Some(g) = app.genie.as_mut() {
             g.stop();
+        }
+        if let Some(isl) = app.island.as_mut() {
+            isl.shutdown();
         }
         if let Some(b) = app.bar.as_mut() {
             b.shutdown();

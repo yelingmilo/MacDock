@@ -98,6 +98,12 @@ pub struct Config {
     pub interface_font: String,
     /// All apps: "apps" (the macOS 26 Apps window, the default) or "classic" (the full-screen Launchpad).
     pub launchpad_style: String,
+    /// Hide Windows administrative micro-tools & CLI sub-shortcuts from Launchpad and the Apps window.
+    pub launchpad_hide_tools: bool,
+    /// Dynamic Island capsule at the top center of the primary screen.
+    pub dynamic_island: bool,
+    /// Dynamic Island style: "pill" (floating capsule) or "notch" (flush with the top edge).
+    pub island_style: String,
     /// Keys we don't know (written by a newer build) survive a save.
     extra: Map<String, Value>,
 }
@@ -274,6 +280,9 @@ impl Default for Config {
             language: "auto".into(),
             interface_font: "auto".into(),
             launchpad_style: "apps".into(),
+            launchpad_hide_tools: true,
+            dynamic_island: true,
+            island_style: "pill".into(),
             wallpaper_enabled: false,
             wallpaper_source: String::new(),
             wallpaper_selected: Vec::new(),
@@ -347,6 +356,8 @@ impl Config {
         b("WallpaperShuffle", &mut c.wallpaper_shuffle);
         b("WallpaperForceOverride", &mut c.wallpaper_force_override);
         b("WallpaperCustomSelection", &mut c.wallpaper_custom_selection);
+        b("LaunchpadHideTools", &mut c.launchpad_hide_tools);
+        b("DynamicIsland", &mut c.dynamic_island);
         if let Some(s) = v.remove("WallpaperSource").and_then(|x| x.as_str().map(String::from)) {
             c.wallpaper_source = s;
         }
@@ -392,6 +403,11 @@ impl Config {
         if let Some(l) = v.remove("LaunchpadStyle").and_then(|x| x.as_str().map(String::from)) {
             if ["apps", "classic"].contains(&l.as_str()) {
                 c.launchpad_style = l;
+            }
+        }
+        if let Some(s) = v.remove("IslandStyle").and_then(|x| x.as_str().map(String::from)) {
+            if ["pill", "notch"].contains(&s.as_str()) {
+                c.island_style = s;
             }
         }
         if let Some(Value::Array(r)) = v.remove("Recent") {
@@ -490,6 +506,9 @@ impl Config {
         // written apart: one more key in the json! above overflows the macro's recursion limit
         m.insert("DockGap".into(), json!(self.dock_gap));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
+        m.insert("LaunchpadHideTools".into(), json!(self.launchpad_hide_tools));
+        m.insert("DynamicIsland".into(), json!(self.dynamic_island));
+        m.insert("IslandStyle".into(), json!(self.island_style));
         Value::Object(m)
     }
 
