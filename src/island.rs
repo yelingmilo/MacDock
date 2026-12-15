@@ -22,7 +22,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -34,7 +34,7 @@ use crate::{push, Ev};
 
 const CANVAS_W: f32 = 420.0;
 const CANVAS_H: f32 = 186.0;
-const PAD_TOP_PILL: f32 = 8.0;
+const PAD_TOP_PILL: f32 = 2.0;
 const SHADOW_PAD: f32 = 14.0;
 const TIMER_POLL: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -288,6 +288,16 @@ pub struct Island {
     hits: Vec<Hit>,
     win_x: i32,
     win_y: i32,
+    offset_x: f32,
+    offset_y: f32,
+    drag: Option<DragState>,
+}
+
+struct DragState {
+    start_cursor: POINT,
+    start_off_x: f32,
+    start_off_y: f32,
+    active: bool,
 }
 
 pub fn create_window() -> HWND {
@@ -429,6 +439,9 @@ impl Island {
             hits: Vec::new(),
             win_x: 0,
             win_y: 0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            drag: None,
         };
         s.poll_power(false);
         s
@@ -548,6 +561,23 @@ impl Island {
     pub fn handle(&mut self, ev: IslandEv) {
         match ev {
             IslandEv::Move(x, y) => {
+                if let Some(d) = self.drag.as_mut() {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        let dx_px = pt.x - d.start_cursor.x;
+                        let dy_px = pt.y - d.start_cursor.y;
+                        if !d.active && (dx_px.abs() >= 5 || dy_px.abs() >= 5) {
+                            d.active = true;
+                            self.pressed_id = None;
+                        }
+                        if d.active {
+                            self.offset_x = d.start_off_x + dx_px as f32 / self.dpi;
+                            self.offset_y = d.start_off_y + dy_px as f32 / self.dpi;
+                            self.reposition();
+                            return;
+                        }
+                    }
+                }
                 if !self.tracking {
                     self.tracking = true;
                     unsafe {
@@ -571,6 +601,9 @@ impl Island {
                 }
             }
             IslandEv::Leave => {
+                if self.drag.as_ref().is_some_and(|d| d.active) {
+                    return;
+                }
                 self.tracking = false;
                 self.hovered = false;
                 self.hover_id = None;
@@ -581,9 +614,29 @@ impl Island {
             IslandEv::Down(x, y) => {
                 let (dx, dy) = (x as f32 / self.dpi, y as f32 / self.dpi);
                 self.pressed_id = self.hit_test(dx, dy);
+                if self.style != "notch" && self.pressed_id == Some(ID_BODY) {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        unsafe { SetCapture(self.hwnd); }
+                        self.drag = Some(DragState {
+                            start_cursor: pt,
+                            start_off_x: self.offset_x,
+                            start_off_y: self.offset_y,
+                            active: false,
+                        });
+                    }
+                }
                 self.draw();
             }
             IslandEv::Up(x, y) => {
+                if self.drag.is_some() {
+                    unsafe { let _ = ReleaseCapture(); }
+                }
+                if self.drag.take().is_some_and(|d| d.active) {
+                    self.pressed_id = None;
+                    self.draw();
+                    return;
+                }
                 let (dx, dy) = (x as f32 / self.dpi, y as f32 / self.dpi);
                 let hit = self.hit_test(dx, dy);
                 let pressed = self.pressed_id.take();
@@ -827,15 +880,18 @@ impl Island {
         let (canvas_w, canvas_h) = self.canvas_dims();
         let cw = (canvas_w * self.dpi).ceil() as i32;
         let ch = (canvas_h * self.dpi).ceil() as i32;
-        let cx = r.left + (r.right - r.left - cw) / 2;
-        let top_dip = if self.style == "notch" {
-            0.0
-        } else if self.menu_bar {
-            34.0
+        let base_cx = r.left + (r.right - r.left - cw) / 2;
+        let top_dip = if self.style == "notch" { 0.0 } else { PAD_TOP_PILL };
+        let base_cy = r.top + (top_dip * self.dpi).round() as i32;
+        let (cx, cy) = if self.style == "notch" {
+            (base_cx, base_cy)
         } else {
-            PAD_TOP_PILL
+            let ox = (self.offset_x * self.dpi).round() as i32;
+            let oy = (self.offset_y * self.dpi).round() as i32;
+            let max_x = (r.right - cw).max(r.left);
+            let max_y = (r.bottom - ch).max(r.top);
+            ((base_cx + ox).clamp(r.left, max_x), (base_cy + oy).clamp(r.top, max_y))
         };
-        let cy = r.top + (top_dip * self.dpi).round() as i32;
         self.win_x = cx;
         self.win_y = cy;
         unsafe {
