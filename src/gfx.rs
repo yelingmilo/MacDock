@@ -1103,6 +1103,68 @@ pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
     }
 }
 
+/// Hint Windows to trim unused pages from the process working set (rate-limited).
+pub fn trim_working_set() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 1500 {
+        return;
+    }
+    if LAST_MS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        unsafe {
+            let h = windows::Win32::System::Threading::GetCurrentProcess();
+            let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+        }
+    }
+}
+
+fn icon_cache_path(parsing: &str, max_px: u32) -> Option<String> {
+    let base = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty())?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in parsing.as_bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(format!("{base}\\MacDock\\icon_cache\\{h:016x}_{max_px}.bin"))
+}
+
+pub fn load_cached_icon(parsing: &str, max_px: u32) -> Option<Pixmap> {
+    let path = icon_cache_path(parsing, max_px)?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() < 12 || &bytes[0..4] != b"MDIC" {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let h = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if w == 0 || h == 0 || w > max_px || h > max_px {
+        return None;
+    }
+    let expected = 12usize.checked_add((w as usize).checked_mul(h as usize)?.checked_mul(4)?)?;
+    if bytes.len() != expected {
+        return None;
+    }
+    Pixmap::from_vec(bytes[12..].to_vec(), IntSize::from_wh(w, h)?)
+}
+
+pub fn save_cached_icon(parsing: &str, max_px: u32, pm: &Pixmap) {
+    if !pm.data().chunks_exact(4).any(|p| p[3] > 0) {
+        return;
+    }
+    let Some(path) = icon_cache_path(parsing, max_px) else { return };
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = Vec::with_capacity(12 + pm.data().len());
+    out.extend_from_slice(b"MDIC");
+    out.extend_from_slice(&pm.width().to_le_bytes());
+    out.extend_from_slice(&pm.height().to_le_bytes());
+    out.extend_from_slice(pm.data());
+    let _ = std::fs::write(&path, out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
