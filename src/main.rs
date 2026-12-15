@@ -50,6 +50,7 @@ mod widgets;
 mod fly_widgets;
 mod hang;
 mod preview;
+mod screenshot;
 mod winkey;
 mod wireless;
 mod watchdog;
@@ -81,6 +82,7 @@ pub enum Ev {
     Settings(fly_settings::Change),
     /// Alt+Space
     Spotlight,
+    Screenshot,
     Island(island::IslandEv),
 }
 
@@ -100,6 +102,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
         Ev::Spotlight => 9,
+        Ev::Screenshot => 11,
         Ev::Island(_) => 10,
     }
 }
@@ -227,6 +230,15 @@ impl App {
         true
     }
 
+    fn update_maximized(&mut self) {
+        let on_primary = self.dock.config().auto_hide_when_maximized && window_maximized_on(self.dock.display.id);
+        self.dock.set_maximized_covered(on_primary);
+        for d in &mut self.secondary {
+            let on = d.config().auto_hide_when_maximized && window_maximized_on(d.display.id);
+            d.set_maximized_covered(on);
+        }
+    }
+
     fn update_fullscreen(&mut self) {
         let full_rect = foreground_fullscreen_rect();
         let full = full_rect.is_some();
@@ -246,6 +258,7 @@ impl App {
             }
             ai_usage::set_paused(on);
             snow::pause(on);
+            screenshot::set_paused(on);
             widgets::pause(on);
             if let Some(b) = self.bar.as_mut() {
                 b.set_hidden(on);
@@ -262,6 +275,7 @@ impl App {
                 taskbar::keep_hidden(); // Explorer re-shows it as the fullscreen app leaves
             }
         }
+        self.update_maximized();
         // the same refresh asks whether a maximized window sits under the bar (its solid mode, if on)
         if let Some(b) = self.bar.as_mut() {
             b.poll_covered();
@@ -375,6 +389,7 @@ impl App {
             let mut b = menubar::MenuBar::new_secondary(menubar::create_window(), d);
             b.set_solid_option(solid);
             b.set_reduce_motion(reduce);
+            b.set_auto_hide(self.dock.config().menu_bar_auto_hide);
             b.start_secondary();
             self.secondary_bars.push(b);
         }
@@ -450,10 +465,11 @@ impl App {
     /// Every app, in the style picked in Settings: the Apps window (macOS 26) or the full-screen Launchpad.
     fn all_apps(&self) -> Box<dyn flyout::Content> {
         let c = self.dock.config();
+        let anim = !c.reduce_motion && c.launch_transition;
         if c.launchpad_style == "classic" {
-            Box::new(launchpad::Launchpad::new(!c.reduce_motion))
+            Box::new(launchpad::Launchpad::new(anim))
         } else {
-            Box::new(apps::Apps::new(!c.reduce_motion))
+            Box::new(apps::Apps::new(anim))
         }
     }
 
@@ -522,6 +538,7 @@ impl App {
                 let c = self.dock.config().clone();
                 match k {
                     Key::WinSpotlight => winkey::set(c.win_spotlight),
+                    Key::MiddleClickScreenshot => screenshot::set(c.middle_click_screenshot),
                     Key::Genie => {
                         if c.genie && self.genie.is_none() {
                             let mut g = genie::Genie::new();
@@ -552,15 +569,25 @@ impl App {
                             taskbar::restore(false);
                         }
                     }
+                    Key::AutoHideWhenMaximized => {
+                        self.update_maximized();
+                    }
                     Key::MenuBarSolid => {
                         let v = c.menu_bar_solid;
                         self.for_each_bar(|b| b.set_solid_option(v));
+                    }
+                    Key::MenuBarAutoHide => {
+                        let v = c.menu_bar_auto_hide;
+                        self.for_each_bar(|b| b.set_auto_hide(v));
+                        if let Some(isl) = self.island.as_mut() {
+                            isl.update_settings(&c.island_style, c.menu_bar && !v, c.reduce_motion);
+                        }
                     }
                     Key::ReduceMotion => {
                         let v = c.reduce_motion;
                         self.for_each_bar(|b| b.set_reduce_motion(v));
                         if let Some(isl) = self.island.as_mut() {
-                            isl.update_settings(&c.island_style, c.menu_bar, c.reduce_motion);
+                            isl.update_settings(&c.island_style, c.menu_bar && !c.menu_bar_auto_hide, c.reduce_motion);
                         }
                     }
                     Key::LaunchpadHideTools => {
@@ -568,7 +595,7 @@ impl App {
                     }
                     Key::DynamicIsland => {
                         if c.dynamic_island && self.island.is_none() {
-                            let mut isl = island::Island::new(island::create_window(), c.island_style.clone(), c.menu_bar, c.reduce_motion);
+                            let mut isl = island::Island::new(island::create_window(), c.island_style.clone(), c.menu_bar && !c.menu_bar_auto_hide, c.reduce_motion);
                             isl.start();
                             if self.fullscreen {
                                 isl.set_hidden(true);
@@ -582,7 +609,7 @@ impl App {
                     }
                     Key::IslandStyle => {
                         if let Some(isl) = self.island.as_mut() {
-                            isl.update_settings(&c.island_style, c.menu_bar, c.reduce_motion);
+                            isl.update_settings(&c.island_style, c.menu_bar && !c.menu_bar_auto_hide, c.reduce_motion);
                         }
                     }
                     Key::BatteryPct | Key::AiUsage | Key::TrayIcons => {
@@ -663,6 +690,7 @@ impl App {
     fn apply_genie_timing(&mut self) {
         let c = self.dock.config();
         flyout::set_motion(!c.reduce_motion);
+        flyout::set_launch_motion(c.launch_transition);
         let secs = (c.genie_secs(false), c.genie_secs(true));
         if let Some(g) = self.genie.as_mut() {
             g.secs = secs;
@@ -726,6 +754,7 @@ impl App {
                 if let Some(a) = action { return self.act(a, source); }
             }
             Ev::Foreground(h) => {
+                self.update_maximized();
                 if let Some(isl) = self.island.as_mut() {
                     if isl.hwnd.0 as isize != h {
                         isl.collapse_if_expanded();
@@ -743,6 +772,7 @@ impl App {
                 }
             }
             Ev::MoveSizeEnd(h) => {
+                self.update_maximized();
                 if let Some(g) = self.genie.as_mut() {
                     g.on_foreground_or_moved(HWND(h as *mut _));
                 }
@@ -819,6 +849,7 @@ impl App {
             }
             Ev::Settings(ch) => return self.on_settings(ch),
             Ev::Spotlight => self.open_spotlight(),
+            Ev::Screenshot => shell::launch("ms-screenclip:"),
             Ev::Genie(ge) => {
                 if let Some(g) = self.genie.as_mut() {
                     g.handle(ge);
@@ -937,6 +968,26 @@ fn desktop_raised() -> bool {
             h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
         }
         false
+    }
+}
+
+fn window_maximized_on(mon: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || shell::window_pid(fg) == std::process::id() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return false;
+        }
+        if GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, &mut cls) as usize;
+        let cls = String::from_utf16_lossy(&cls[..n]);
+        if ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) {
+            return false;
+        }
+        MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == mon && IsZoomed(fg).as_bool()
     }
 }
 
@@ -1074,7 +1125,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         b
     });
     let island = cfg.dynamic_island.then(|| {
-        island::Island::new(island::create_window(), cfg.island_style.clone(), cfg.menu_bar, cfg.reduce_motion)
+        island::Island::new(island::create_window(), cfg.island_style.clone(), cfg.menu_bar && !cfg.menu_bar_auto_hide, cfg.reduce_motion)
     });
     if cfg.menu_bar && cfg.ai_usage {
         ai_usage::start(cfg.claude_limit_5h, cfg.claude_usage_oauth, || {});
@@ -1090,6 +1141,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
     }
     if let Some(b) = app.bar.as_mut() {
+        b.set_auto_hide(app.dock.config().menu_bar_auto_hide);
         b.start(); // reserve the top strip before the dock measures the work area
     }
     if let Some(isl) = app.island.as_mut() {
@@ -1105,6 +1157,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         fan::start();
     }
     winkey::set(app.dock.config().win_spotlight);
+    screenshot::set(app.dock.config().middle_click_screenshot);
     snow::set(app.dock.config().snowing());
     update::cleanup();
     if app.dock.config().update_check {
@@ -1136,7 +1189,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break;
                 }
                 if msg.message == WM_HOTKEY {
-                    push(Ev::Spotlight);
+                    if msg.wParam.0 == screenshot::HOTKEY_ID {
+                        push(Ev::Screenshot);
+                    } else {
+                        push(Ev::Spotlight);
+                    }
                 }
                 if taskbar_created != 0 && msg.message == taskbar_created && hide_taskbar {
                     taskbar::keep_hidden();
@@ -1151,7 +1208,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break 'run;
                 }
                 if msg.message == WM_HOTKEY {
-                    push(Ev::Spotlight);
+                    if msg.wParam.0 == screenshot::HOTKEY_ID {
+                        push(Ev::Screenshot);
+                    } else {
+                        push(Ev::Spotlight);
+                    }
                 }
                 if taskbar_created != 0 && msg.message == taskbar_created && hide_taskbar {
                     taskbar::keep_hidden();

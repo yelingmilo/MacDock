@@ -256,6 +256,7 @@ pub struct Island {
     reduce_motion: bool,
     hidden: bool,
     surface: Option<Surface>,
+    shadow_cache: Option<((u32, i32, i32, i32, bool), (Pixmap, f32, f32))>,
 
     expanded: bool,
     hovered: bool,
@@ -402,6 +403,7 @@ impl Island {
             reduce_motion,
             hidden: false,
             surface: None,
+            shadow_cache: None,
             expanded: false,
             hovered: false,
             hover_id: None,
@@ -480,6 +482,10 @@ impl Island {
         self.hidden = hidden;
         if hidden {
             self.expanded = false;
+            self.surface = None;
+            self.shadow_cache = None;
+            self.media = None;
+            self.media_gen = 0;
             unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
         } else {
             unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
@@ -808,10 +814,19 @@ impl Island {
         self.last_frame = None;
     }
 
+    fn canvas_dims(&self) -> (f32, f32) {
+        if self.expanded || self.w_spring.value > 270.0 || self.h_spring.value > 46.0 {
+            (CANVAS_W, CANVAS_H)
+        } else {
+            (296.0, 66.0)
+        }
+    }
+
     fn reposition(&mut self) {
         let r = self.display.rect;
-        let cw = (CANVAS_W * self.dpi).ceil() as i32;
-        let ch = (CANVAS_H * self.dpi).ceil() as i32;
+        let (canvas_w, canvas_h) = self.canvas_dims();
+        let cw = (canvas_w * self.dpi).ceil() as i32;
+        let ch = (canvas_h * self.dpi).ceil() as i32;
         let cx = r.left + (r.right - r.left - cw) / 2;
         let top_dip = if self.style == "notch" {
             0.0
@@ -838,8 +853,13 @@ impl Island {
             return;
         }
         let d = self.dpi;
-        let cw_px = (CANVAS_W * d).ceil() as u32;
-        let ch_px = (CANVAS_H * d).ceil() as u32;
+        let (canvas_w, canvas_h) = self.canvas_dims();
+        let cw_px = (canvas_w * d).ceil() as u32;
+        let ch_px = (canvas_h * d).ceil() as u32;
+        let resized = self.surface.as_ref().is_none_or(|s| s.w != cw_px || s.h != ch_px);
+        if resized {
+            self.reposition();
+        }
         let mut surf = match self.surface.take() {
             Some(s) if s.w == cw_px && s.h == ch_px => s,
             _ => match Surface::new(cw_px, ch_px) {
@@ -849,9 +869,9 @@ impl Island {
         };
         surf.bytes().fill(0);
 
-        let w = self.w_spring.value.clamp(120.0, CANVAS_W - 2.0 * SHADOW_PAD);
-        let h = self.h_spring.value.clamp(28.0, CANVAS_H - SHADOW_PAD - 6.0);
-        let x = (CANVAS_W - w) / 2.0;
+        let w = self.w_spring.value.clamp(120.0, canvas_w - 2.0 * SHADOW_PAD);
+        let h = self.h_spring.value.clamp(28.0, canvas_h - SHADOW_PAD - 6.0);
+        let x = (canvas_w - w) / 2.0;
         let notch = self.style == "notch";
         let y = if notch { 0.0 } else { 4.0 };
         let rad = if self.expanded { 24.0 } else { (h / 2.0).min(19.0) };
@@ -872,8 +892,18 @@ impl Island {
 
         let mut pm = surf.pixmap();
 
-        // 1. Drop shadow
-        if let Some((sh, sx, sy)) = gfx::rrect_shadow(x * d, (y + 3.0) * d, w * d, h * d, rad * d, 9.0 * d, (0, 0, 0, 125)) {
+        // 1. Drop shadow (cached when collapsed & settled to avoid per-frame blur allocations)
+        let settled_collapsed = !self.expanded && !self.w_spring.active() && !self.h_spring.active();
+        if settled_collapsed {
+            let skey = (cw_px, (w * d).round() as i32, (h * d).round() as i32, (rad * d).round() as i32, notch);
+            if self.shadow_cache.as_ref().is_none_or(|(k, _)| *k != skey) {
+                self.shadow_cache = gfx::rrect_shadow(x * d, (y + 3.0) * d, w * d, h * d, rad * d, 9.0 * d, (0, 0, 0, 125))
+                    .map(|sh| (skey, sh));
+            }
+            if let Some((_, (sh, sx, sy))) = &self.shadow_cache {
+                gfx::blit_over(&mut pm, sh, sx.round() as i32, sy.round() as i32);
+            }
+        } else if let Some((sh, sx, sy)) = gfx::rrect_shadow(x * d, (y + 3.0) * d, w * d, h * d, rad * d, 9.0 * d, (0, 0, 0, 125)) {
             gfx::blit_over(&mut pm, &sh, sx.round() as i32, sy.round() as i32);
         }
 
