@@ -41,7 +41,7 @@ struct Card {
     hwnd: isize,
     /// DWM thumbnail handle, or 0 for a fallback card.
     thumbnail: isize,
-    /// The source cannot be thumbnailed (elevated, minimized with no client, or a
+    /// The source cannot be thumbnailable (elevated, minimized with no client, or a
     /// window DWM refuses); the card is drawn from its icon and title instead.
     fallback: bool,
     /// The source's icon, borrowed from `WM_GETICON`/the class (never destroyed).
@@ -253,6 +253,7 @@ pub fn hide() {
                 LPARAM(0),
             );
         }
+        crate::gfx::trim_working_set();
     }
 }
 

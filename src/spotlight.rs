@@ -162,7 +162,7 @@ fn load_recent() {
 fn want_icons(links: Vec<String>) {
     let todo: Vec<String> = {
         let mut m = FILE_ICONS.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() > 200 {
+        if m.len() > 48 {
             m.clear();
         }
         links.into_iter().filter(|l| !m.contains_key(l)).collect()
@@ -687,6 +687,14 @@ impl Content for Spotlight {
 
     fn closing(&mut self) {
         NOTIFY.store(0, Ordering::Relaxed);
+        self.apps.clear();
+        crate::launchpad::trim_icons();
+        if let Ok(mut m) = FILE_ICONS.lock() {
+            if m.len() > 24 {
+                m.clear();
+            }
+        }
+        crate::gfx::trim_working_set();
     }
 
     fn data(&mut self) {

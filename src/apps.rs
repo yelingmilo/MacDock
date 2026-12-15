@@ -523,6 +523,7 @@ impl Content for Apps {
         NOTIFY.store(0, Ordering::Relaxed);
         self.apps.clear();
         crate::launchpad::trim_icons();
+        crate::gfx::trim_working_set();
     }
 
     fn data(&mut self) {

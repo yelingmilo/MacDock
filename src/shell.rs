@@ -155,34 +155,41 @@ pub fn display_name(parsing: &str) -> Option<String> {
 /// The shell's own icon for anything parseable (shell:AppsFolder\…, .lnk, .exe), as premultiplied BGRA.
 /// Shrunk to `max_px` so the cache holds what is drawn, not 256 px originals.
 pub fn icon(parsing: &str, max_px: u32) -> Option<Pixmap> {
-    unsafe {
+    if let Some(pm) = crate::gfx::load_cached_icon(parsing, max_px) {
+        return Some(pm);
+    }
+    let pm = unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         // Prefer native resources: the image factory can pad a small preview inside a bordered canvas.
         if let Some(pm) = resource_icon(&item, parsing, max_px) {
-            return Some(pm);
+            pm
+        } else {
+            let f: IShellItemImageFactory = item.cast().ok()?;
+            let ask = if max_px > 128 { 256 } else { 128 };
+            let hbm = f.GetImage(SIZE { cx: ask, cy: ask }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+            let pm = hbitmap_pixels(hbm);
+            let _ = DeleteObject(hbm);
+            let pm = pm?;
+            if pm.width() <= max_px {
+                pm
+            } else {
+                let mut small = Pixmap::new(max_px, max_px)?;
+                let s = max_px as f32 / pm.width() as f32;
+                small.draw_pixmap(
+                    0,
+                    0,
+                    pm.as_ref(),
+                    &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() },
+                    tiny_skia::Transform::from_scale(s, s),
+                    None,
+                );
+                small
+            }
         }
-        let f: IShellItemImageFactory = item.cast().ok()?;
-        let ask = if max_px > 128 { 256 } else { 128 };
-        let hbm = f.GetImage(SIZE { cx: ask, cy: ask }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
-        let pm = hbitmap_pixels(hbm);
-        let _ = DeleteObject(hbm);
-        let pm = pm?;
-        if pm.width() <= max_px {
-            return Some(pm);
-        }
-        let mut small = Pixmap::new(max_px, max_px)?;
-        let s = max_px as f32 / pm.width() as f32;
-        small.draw_pixmap(
-            0,
-            0,
-            pm.as_ref(),
-            &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() },
-            tiny_skia::Transform::from_scale(s, s),
-            None,
-        );
-        Some(small)
-    }
+    };
+    crate::gfx::save_cached_icon(parsing, max_px, &pm);
+    Some(pm)
 }
 
 /// Use a packaged logo or the icon group specified by the shell item.
@@ -332,6 +339,9 @@ impl Shell {
                 }
                 let _ = CloseHandle(h);
             }
+        }
+        if self.procs.len() >= 256 {
+            self.procs.clear();
         }
         self.procs.insert(pid, r.clone());
         r
