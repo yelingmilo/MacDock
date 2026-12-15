@@ -4,6 +4,7 @@
 //! behind it, reserved as an AppBar so maximized windows stop under it. Drawn only when something changes.
 
 use std::collections::HashMap;
+use std::time::Instant;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ const TIMER_DISPLAY: usize = 2;
 const TIMER_WALLPAPER: usize = 3;
 /// the solid-menu-bar crossfade (about 150 ms of 16 ms steps)
 const TIMER_SOLID: usize = 4;
+const TIMER_AUTO_HIDE: usize = 5;
 const SOLID_STEP: f32 = 16.0 / 150.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -531,6 +533,9 @@ pub struct MenuBar {
     solid_mix: f32,       // 0 = the usual bar, 1 = solid; crossfades to `covered`
     solid_dark: bool,     // the colour the solid bar takes: dark in Windows dark mode
     reduce_motion: bool,  // snap instead of crossfading
+    auto_hide_opt: bool,  // Settings: auto-hide the menu bar until cursor touches top edge
+    edge_hidden: bool,    // currently hidden by auto_hide_opt
+    last_top: Instant,
 }
 
 /// What the main bar has already sampled: the other monitors' bars draw this instead of asking Windows (and the
@@ -582,6 +587,7 @@ impl MenuBar {
             app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), update: false, battery: None, net: Net::Off,
             tracking: false, dirty: true, auto_hide_dock: false,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
+            auto_hide_opt: false, edge_hidden: false, last_top: Instant::now(),
         }
     }
 
@@ -627,7 +633,7 @@ impl MenuBar {
         }
         self.surface = None;
         self.dirty = true;
-        if !self.hidden {
+        if !self.hidden && !self.auto_hide_opt {
             self.reserve();
         }
     }
@@ -669,11 +675,13 @@ impl MenuBar {
     /// Explorer owns AppBar registrations; a new shell starts with an empty list.
     pub fn shell_restarted(&mut self) {
         self.appbar = false;
-        self.reserve();
+        if !self.hidden && !self.auto_hide_opt {
+            self.reserve();
+        }
     }
 
     pub fn ensure_reservation(&mut self) {
-        if !self.appbar {
+        if !self.appbar && !self.hidden && !self.auto_hide_opt {
             self.reserve();
         }
     }
@@ -701,14 +709,23 @@ impl MenuBar {
                 if self.primary {
                     let _ = KillTimer(self.hwnd, TIMER_TICK);
                 }
+                if self.auto_hide_opt {
+                    let _ = KillTimer(self.hwnd, TIMER_AUTO_HIDE);
+                }
             } else {
                 if self.primary {
                     SetTimer(self.hwnd, TIMER_TICK, 1000, None);
                     self.tick();
                 }
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.dirty = true;
-                self.render();
+                if self.auto_hide_opt {
+                    self.last_top = Instant::now();
+                    SetTimer(self.hwnd, TIMER_AUTO_HIDE, 80, None);
+                }
+                if !self.auto_hide_opt || !self.edge_hidden {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    self.dirty = true;
+                    self.render();
+                }
             }
         }
     }
@@ -855,13 +872,14 @@ impl MenuBar {
                 self.load_frost();
             }
             BarEv::Timer(TIMER_SOLID) => self.step_solid(),
+            BarEv::Timer(TIMER_AUTO_HIDE) => self.step_auto_hide(),
             BarEv::Timer(_) => {}
             BarEv::Display => unsafe {
                 // let Windows settle (several messages arrive per change), then refit once
                 SetTimer(self.hwnd, TIMER_DISPLAY, 400, None);
             },
             BarEv::AppBar(1 /* ABN_POSCHANGED */, _) => {
-                if !self.hidden {
+                if !self.hidden && !self.auto_hide_opt {
                     self.reserve();
                 }
             }
@@ -892,6 +910,60 @@ impl MenuBar {
     /// Settings: Reduce motion snaps the solid bar instead of crossfading it.
     pub fn set_reduce_motion(&mut self, on: bool) {
         self.reduce_motion = on;
+    }
+
+    pub fn set_auto_hide(&mut self, on: bool) {
+        if self.auto_hide_opt == on {
+            return;
+        }
+        self.auto_hide_opt = on;
+        if on {
+            self.unreserve();
+            self.last_top = Instant::now();
+            if !self.hidden {
+                unsafe { SetTimer(self.hwnd, TIMER_AUTO_HIDE, 80, None); }
+            }
+        } else {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_AUTO_HIDE); }
+            self.edge_hidden = false;
+            if !self.hidden {
+                self.reserve();
+                unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
+                self.dirty = true;
+                self.render();
+            }
+        }
+    }
+
+    fn step_auto_hide(&mut self) {
+        if !self.auto_hide_opt || self.hidden {
+            return;
+        }
+        let mut p = windows::Win32::Foundation::POINT::default();
+        unsafe { let _ = GetCursorPos(&mut p); }
+        let bar_h = self.px(H);
+        let in_bar = !self.edge_hidden
+            && p.x >= self.display.rect.left
+            && p.x < self.display.rect.right
+            && p.y >= self.display.rect.top
+            && p.y < self.display.rect.top + bar_h + 4;
+        if self.display.at_top(p) || in_bar || self.open.is_some() {
+            self.last_top = Instant::now();
+        }
+        let want_hide = self.last_top.elapsed() >= Duration::from_millis(400);
+        if want_hide != self.edge_hidden {
+            self.edge_hidden = want_hide;
+            unsafe {
+                if want_hide {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    hide_tip();
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    self.dirty = true;
+                    self.render();
+                }
+            }
+        }
     }
 
     /// Once per refresh (main.rs, next to the fullscreen check): is a maximized window under the bar? Asks Windows
