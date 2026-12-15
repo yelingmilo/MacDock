@@ -42,6 +42,16 @@ pub fn motion() -> bool {
     MOTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static LAUNCH_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_launch_motion(on: bool) {
+    LAUNCH_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn launch_motion() -> bool {
+    motion() && LAUNCH_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The blurred, dimmed wallpaper behind full-screen panels, kept for the next open (screen px).
 static BACKDROP: std::sync::Mutex<Option<std::sync::Arc<Pixmap>>> = std::sync::Mutex::new(None);
 
@@ -740,7 +750,8 @@ impl Flyout {
         self.content.closing();
         self.anim_timer = false;
         unsafe {
-            if !motion() || IsIconic(self.hwnd).as_bool() {
+            let use_motion = if self.kind == crate::menubar::Extra::Launchpad { launch_motion() } else { motion() };
+            if !use_motion || IsIconic(self.hwnd).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
                 return;
             }
