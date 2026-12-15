@@ -41,6 +41,13 @@ impl Display {
 
     pub fn bottom_strip(self, height: i32) -> RECT { RECT { top: self.rect.bottom - height, ..self.rect } }
 
+    pub fn top_strip(self, height: i32) -> RECT { RECT { bottom: self.rect.top + height, ..self.rect } }
+
+    pub fn at_top(self, p: POINT) -> bool {
+        let r = self.top_strip(3);
+        p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    }
+
     pub fn at_bottom(self, p: POINT) -> bool {
         let r = self.bottom_strip(2);
         p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
