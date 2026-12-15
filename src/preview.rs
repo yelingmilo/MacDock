@@ -10,9 +10,10 @@ use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-    SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, HBRUSH, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetStockObject, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH,
+    HGDIOBJ, NULL_PEN, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -24,13 +25,12 @@ const MAX_CARDS: usize = 5;
 /// Card width at 100 % scaling.
 const CARD_W: i32 = 224;
 /// Space between cards and around the grid at 100 % scaling.
-const GAP: i32 = 12;
-const PAD: i32 = 14;
+const GAP: i32 = 8;
+const PAD: i32 = 5;
 /// Height of a card's title strip.
-const TITLE_H: i32 = 26;
+const TITLE_H: i32 = 24;
 /// The per-card close button.
-const CLOSE: i32 = 22;
-const BORDER: i32 = 2;
+const CLOSE: i32 = 18;
 
 static HOST: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
@@ -89,7 +89,6 @@ pub fn show(
     let gap = (GAP as f32 * scale).round() as i32;
     let title_h = (TITLE_H as f32 * scale).round() as i32;
     let close_px = (CLOSE as f32 * scale).round() as i32;
-    let border = (BORDER as f32 * scale).round().max(1.0) as i32;
 
     // Every listed window gets a card; only dead handles and duplicates are
     // dropped, so an app with several windows previews all of them.
@@ -115,7 +114,7 @@ pub fn show(
     let fit_w = ((available - gap * (count - 1)) / count).max(80);
     let card_w = ((CARD_W as f32 * scale).round() as i32).clamp(80, fit_w);
     let image_h = ((card_w as f32) * 9.0 / 16.0).round() as i32;
-    let card_h = title_h + image_h + border * 2;
+    let card_h = title_h + image_h;
     let total_w = count * card_w + (count - 1) * gap + pad * 2;
     let total_h = pad * 2 + card_h;
 
@@ -143,16 +142,16 @@ pub fn show(
             bottom: pad + card_h,
         };
         let image = RECT {
-            left: card.left + border,
-            top: card.top + border + title_h,
-            right: card.right - border,
-            bottom: card.top + border + title_h + image_h,
+            left: card.left,
+            top: card.top + title_h,
+            right: card.right,
+            bottom: card.bottom,
         };
-        let close_y = card.top + border + ((title_h - close_px) / 2).max(0);
+        let close_y = card.top + ((title_h - close_px) / 2).max(0);
         let close = RECT {
-            left: card.right - border - close_px - 2,
+            left: card.right - close_px - 4,
             top: close_y,
-            right: card.right - border - 2,
+            right: card.right - 4,
             bottom: (close_y + close_px).min(image.top),
         };
         // A window can be listed yet not thumbnailable: an elevated window DWM
@@ -511,6 +510,19 @@ fn fill(hdc: windows::Win32::Graphics::Gdi::HDC, rect: &RECT, color: u32) {
     }
 }
 
+unsafe fn fill_round(hdc: windows::Win32::Graphics::Gdi::HDC, rect: &RECT, radius: i32, color: u32) {
+    let brush = CreateSolidBrush(COLORREF(color));
+    if brush.0.is_null() {
+        return;
+    }
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let _ = RoundRect(hdc, rect.left, rect.top, rect.right + 1, rect.bottom + 1, radius, radius);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -520,23 +532,19 @@ unsafe fn paint(hwnd: HWND) {
             return;
         };
         unsafe {
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            fill(hdc, &client, 0x001E1E1E);
             let _ = SetBkMode(hdc, TRANSPARENT);
+            let card_r = (10.0 * preview.scale).round().max(6.0) as i32;
             for (i, card) in preview.cards.iter().enumerate() {
                 let hovered = preview.hover == Some(i);
-                // Card background and its hover border, drawn under the
-                // thumbnail but outside the image inset so it stays visible.
-                let bg = if hovered { 0x002B2B2B } else { 0x001E1E1E };
-                fill(hdc, &card.card, bg);
+                // Borderless rounded card highlight on hover (pure GDI, zero extra buffers).
                 if hovered {
-                    let accent = 0x00D4783C;
-                    let b = (2.0 * preview.scale).round().max(1.0) as i32;
-                    fill(hdc, &RECT { left: card.card.left, top: card.card.top, right: card.card.right, bottom: card.card.top + b }, accent);
-                    fill(hdc, &RECT { left: card.card.left, top: card.card.bottom - b, right: card.card.right, bottom: card.card.bottom }, accent);
-                    fill(hdc, &RECT { left: card.card.left, top: card.card.top, right: card.card.left + b, bottom: card.card.bottom }, accent);
-                    fill(hdc, &RECT { left: card.card.right - b, top: card.card.top, right: card.card.right, bottom: card.card.bottom }, accent);
+                    fill_round(hdc, &card.card, card_r, 0x002C2C2C);
                 }
                 if card.fallback {
-                    fill(hdc, &card.image, 0x00262626);
+                    fill_round(hdc, &card.image, (8.0 * preview.scale).round().max(4.0) as i32, 0x00262626);
                     if card.icon != 0 {
                         let card_w = card.image.right - card.image.left;
                         let card_h = card.image.bottom - card.image.top;
@@ -556,14 +564,12 @@ unsafe fn paint(hwnd: HWND) {
                         );
                     }
                 }
-                // Header strip above the thumbnail: title on the left, close button on the right
-                // (kept outside `card.image` so DWM thumbnail composition never covers the × button).
-                let b = (BORDER as f32 * preview.scale).round().max(1.0) as i32;
+                // Header strip above the thumbnail: title on the left, rounded close pill on the right.
                 let mut title: Vec<u16> = card.title.encode_utf16().collect();
                 let mut title_rect = RECT {
-                    left: card.card.left + b + 8,
-                    top: card.card.top + b,
-                    right: (card.close.left - 4).max(card.card.left + b + 8),
+                    left: card.card.left + 8,
+                    top: card.card.top,
+                    right: (card.close.left - 4).max(card.card.left + 8),
                     bottom: card.image.top,
                 };
                 let _ = SetTextColor(hdc, COLORREF(0x00ECECEC));
@@ -573,18 +579,23 @@ unsafe fn paint(hwnd: HWND) {
                     &mut title_rect,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                // The card's own close button, top-right of the header strip (BGR COLORREF).
                 let close_hot = preview.hover_close == Some(i);
-                fill(hdc, &card.close, if close_hot { 0x003838D4 } else { 0x00373737 });
-                let mut mark: Vec<u16> = "×".encode_utf16().collect();
-                let mut mark_rect = card.close;
-                let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                let _ = DrawTextW(
-                    hdc,
-                    &mut mark,
-                    &mut mark_rect,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
+                let close_w = card.close.right - card.close.left;
+                fill_round(hdc, &card.close, close_w, if close_hot { 0x003838D4 } else { 0x00343434 });
+                let stroke_w = (1.5 * preview.scale).round().max(1.0) as i32;
+                let pen = CreatePen(PS_SOLID, stroke_w, COLORREF(0x00FFFFFF));
+                if !pen.0.is_null() {
+                    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                    let cx = (card.close.left + card.close.right) / 2;
+                    let cy = (card.close.top + card.close.bottom) / 2;
+                    let arm = (close_w as f32 * 0.24).round().max(3.0) as i32;
+                    let _ = MoveToEx(hdc, cx - arm, cy - arm, None);
+                    let _ = LineTo(hdc, cx + arm + 1, cy + arm + 1);
+                    let _ = MoveToEx(hdc, cx + arm, cy - arm, None);
+                    let _ = LineTo(hdc, cx - arm - 1, cy + arm + 1);
+                    SelectObject(hdc, old_pen);
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
+                }
             }
         }
     });
