@@ -446,6 +446,7 @@ pub struct Dock {
     reserved: Option<windows::Win32::Foundation::RECT>,
     // auto-hide
     hide: f64,
+    maximized_covered: bool,
     peek_until: Instant,
     last_near: Instant,
     // press / drag
@@ -513,7 +514,7 @@ impl Dock {
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
             plate_w: 0.0, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
-            hide: 0.0, peek_until: now, last_near: now,
+            hide: 0.0, maximized_covered: false, peek_until: now, last_near: now,
             pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
             last_app: unsafe { GetForegroundWindow() },
             seen: None, toasts: Vec::new(), toast_job: None, look_pending: false, preview_hover: None, preview_leave: None, preview_timer: false, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0), tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
@@ -530,7 +531,7 @@ impl Dock {
             SetTimer(self.hwnd, TIMER_REFRESH, 700, None);
             SetTimer(self.hwnd, TIMER_WALLPAPER, 5_000, None);
             SetTimer(self.hwnd, TIMER_SLIDESHOW, 60_000, None);
-            if self.cfg.auto_hide {
+            if self.cfg.auto_hide || self.cfg.auto_hide_when_maximized {
                 SetTimer(self.hwnd, TIMER_EDGE, 60, None);
             }
             if self.cfg.badges {
@@ -545,7 +546,7 @@ impl Dock {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
-        if !self.cfg.auto_hide {
+        if self.should_reserve() {
             self.reserve();
         }
     }
@@ -607,13 +608,13 @@ impl Dock {
     pub fn shell_restarted(&mut self) {
         self.appbar = false;
         self.reserved = None;
-        if !self.cfg.auto_hide {
+        if self.should_reserve() {
             self.reserve();
         }
     }
 
     pub fn ensure_reservation(&mut self) {
-        if self.reserved.is_none() && !self.cfg.auto_hide {
+        if self.reserved.is_none() && self.should_reserve() {
             self.reserve();
         }
     }
@@ -633,6 +634,27 @@ impl Dock {
 
     pub fn auto_hide(&self) -> bool {
         self.cfg.auto_hide
+    }
+
+    pub fn effective_auto_hide(&self) -> bool {
+        self.cfg.auto_hide || (self.cfg.auto_hide_when_maximized && self.maximized_covered)
+    }
+
+    pub fn should_reserve(&self) -> bool {
+        !self.cfg.auto_hide && !self.cfg.auto_hide_when_maximized
+    }
+
+    pub fn set_maximized_covered(&mut self, covered: bool) {
+        if covered == self.maximized_covered {
+            return;
+        }
+        self.maximized_covered = covered;
+        if self.cfg.auto_hide_when_maximized && !self.cfg.auto_hide {
+            if !covered {
+                self.last_near = Instant::now();
+            }
+            self.wake();
+        }
     }
 
     /// Change a setting owned by another part of the app (the menu bar) through the dock's config, so the
@@ -681,7 +703,7 @@ impl Dock {
             self.drawn.clear();
             self.wake();
         }
-        if old.auto_hide != self.cfg.auto_hide {
+        if old.auto_hide != self.cfg.auto_hide || old.auto_hide_when_maximized != self.cfg.auto_hide_when_maximized {
             let on = self.cfg.auto_hide;
             self.apply_auto_hide(on);
         }
@@ -726,13 +748,16 @@ impl Dock {
         self.apply_auto_hide(on);
     }
 
-    fn apply_auto_hide(&mut self, on: bool) {
+    fn apply_auto_hide(&mut self, _on: bool) {
         unsafe {
-            if on {
+            if self.should_reserve() {
+                self.reserve();
+            } else {
                 self.unreserve();
+            }
+            if self.cfg.auto_hide || self.cfg.auto_hide_when_maximized {
                 SetTimer(self.hwnd, TIMER_EDGE, 60, None);
             } else {
-                self.reserve();
                 let _ = KillTimer(self.hwnd, TIMER_EDGE);
             }
         }
@@ -750,7 +775,7 @@ impl Dock {
 
     /// Show the dock for a moment even when hidden: a genie aiming at it, an app asking for attention.
     pub fn peek(&mut self, seconds: f64) {
-        if !self.cfg.auto_hide {
+        if !self.effective_auto_hide() {
             return;
         }
         let until = Instant::now() + Duration::from_secs_f64(seconds);
@@ -771,7 +796,7 @@ impl Dock {
         (self.screen_w, self.screen_h, self.dpi) = self.display.dimensions();
         self.fit_b = f64::MAX;
         self.fit_icons();
-        if !self.cfg.auto_hide {
+        if self.should_reserve() {
             self.reserve();
         }
         self.fit_window();
@@ -1171,7 +1196,7 @@ impl Dock {
         let next = if b >= self.cfg.icon_size { f64::MAX } else { b.floor() };
         if next != self.fit_b {
             self.fit_b = next;
-            if !self.cfg.auto_hide {
+            if self.should_reserve() {
                 self.reserve(); // the plate got shorter or taller
             }
             for it in &mut self.items {
@@ -1892,8 +1917,9 @@ impl Dock {
             hovering = my >= plate_top - 70.0;
         }
 
+        let hiding = self.effective_auto_hide();
         let kh = self.cfg.ease(dt, 13.0, self.cfg.hide_speed);
-        if self.cfg.auto_hide {
+        if hiding {
             if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || crate::fan::is_open() || crate::preview::contains_cursor() {
                 self.last_near = now;
             }
@@ -2077,7 +2103,7 @@ impl Dock {
         self.render(plate_top, plate_bottom);
 
         // nothing moving and the pointer is away: stop ticking until something wakes us
-        let hide_target = if self.cfg.auto_hide && now >= self.peek_until && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
+        let hide_target = if hiding && now >= self.peek_until && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
         if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
             self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
         }
@@ -2688,7 +2714,7 @@ impl Dock {
                 self.apply_display();
             }
             DockEv::AppBar(ABN_POSCHANGED, _) => {
-                if !self.cfg.auto_hide {
+                if self.should_reserve() {
                     self.reserve();
                 }
             }

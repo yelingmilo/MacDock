@@ -21,6 +21,7 @@ pub enum Key {
     IconSize,
     Magnify,
     AutoHide,
+    AutoHideWhenMaximized,
     Recents,
     WindowFan,
     Downloads,
@@ -34,6 +35,7 @@ pub enum Key {
     ThisScreen,
     PerWindow,
     WinSpotlight,
+    MiddleClickScreenshot,
     BatteryPct,
     SecondaryDocks,
     AiUsage,
@@ -47,6 +49,7 @@ pub enum Key {
     ReduceMotion,
     LiveGlass,
     LaunchBounce,
+    LaunchTransition,
     /// index into config::TINTS
     DockTint,
     /// index into config::TINT_COLORS
@@ -64,6 +67,7 @@ pub enum Key {
     Snow,
     /// the menu bar goes solid while a maximized window is under it
     MenuBarSolid,
+    MenuBarAutoHide,
     WallpaperEnabled,
     WallpaperShuffle,
     WallpaperForceOverride,
@@ -206,6 +210,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         }
         Key::Snow => Some(&mut c.snow),
         Key::AutoHide => Some(&mut c.auto_hide),
+        Key::AutoHideWhenMaximized => Some(&mut c.auto_hide_when_maximized),
         Key::Recents => Some(&mut c.show_recents),
         Key::WindowFan => Some(&mut c.window_fan),
         Key::Downloads => Some(&mut c.downloads_stack),
@@ -219,16 +224,19 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::ThisScreen => Some(&mut c.switcher_this_screen),
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::WinSpotlight => Some(&mut c.win_spotlight),
+        Key::MiddleClickScreenshot => Some(&mut c.middle_click_screenshot),
         Key::BatteryPct => Some(&mut c.battery_percent),
         Key::SecondaryDocks => Some(&mut c.secondary_docks),
         Key::AiUsage => Some(&mut c.ai_usage),
         Key::ClaudeOAuth => Some(&mut c.claude_usage_oauth),
         Key::TrayIcons => Some(&mut c.tray_icons),
         Key::MenuBarSolid => Some(&mut c.menu_bar_solid),
+        Key::MenuBarAutoHide => Some(&mut c.menu_bar_auto_hide),
         Key::Genie => Some(&mut c.genie),
         Key::ReduceMotion => Some(&mut c.reduce_motion),
         Key::LiveGlass => Some(&mut c.live_glass),
         Key::LaunchBounce => Some(&mut c.launch_bounce),
+        Key::LaunchTransition => Some(&mut c.launch_transition),
         Key::WallpaperEnabled => Some(&mut c.wallpaper_enabled),
         Key::WallpaperShuffle => Some(&mut c.wallpaper_shuffle),
         Key::WallpaperForceOverride => Some(&mut c.wallpaper_force_override),
@@ -348,6 +356,7 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
             ]));
             v.push(("", vec![
                 Row::Switch(Key::AutoHide, "Automatically hide the dock"),
+                Row::Switch(Key::AutoHideWhenMaximized, "Auto-hide dock when a window is maximized"),
                 Row::Switch(Key::Recents, "Show recent apps"),
                 Row::Switch(Key::WindowFan, "Fan out windows on hover"),
                 Row::Switch(Key::Downloads, "Show Downloads stack"),
@@ -381,6 +390,7 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
                 bar.push(Row::Switch(Key::AiUsage, "AI usage in the menu bar"));
                 if c.ai_usage { bar.push(Row::Switch(Key::ClaudeOAuth, "Claude limits from your Claude login")); }
                 bar.push(Row::Switch(Key::MenuBarSolid, "Solid menu bar when a window is maximized"));
+                bar.push(Row::Switch(Key::MenuBarAutoHide, "Automatically hide the menu bar"));
             }
             v.push(("", bar));
             let mut isl = vec![Row::Switch(Key::DynamicIsland, "Dynamic Island")];
@@ -398,7 +408,7 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
                 tab.push(Row::Switch(Key::PerWindow, "Alt+Tab: one entry per window"));
             }
             v.push(("", tab));
-            v.push(("", vec![Row::Switch(Key::WinSpotlight, "Windows key opens Spotlight"), Row::Switch(Key::SecondaryDocks, "Docks on secondary monitors")]));
+            v.push(("", vec![Row::Switch(Key::WinSpotlight, "Windows key opens Spotlight"), Row::Switch(Key::MiddleClickScreenshot, "Middle-click anywhere to take a screenshot"), Row::Switch(Key::SecondaryDocks, "Docks on secondary monitors")]));
         }
         4 => {
             let mut a = vec![Row::Switch(Key::Genie, "Genie effect when minimizing")];
@@ -411,6 +421,7 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
             ]));
             v.push(("", vec![
                 Row::Switch(Key::LaunchBounce, "Bounce icons while apps open"),
+                Row::Switch(Key::LaunchTransition, "Play app & Launchpad open animations"),
                 Row::Switch(Key::ReduceMotion, "Reduce motion"),
                 Row::Note("Reduce motion snaps the dock instead of animating it. Turn the Genie effect off to minimize with the Windows animation."),
             ]));
@@ -765,6 +776,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::DockGap => c.dock_gap,
         Key::Snow => b(c.snow),
         Key::AutoHide => b(c.auto_hide),
+        Key::AutoHideWhenMaximized => b(c.auto_hide_when_maximized),
         Key::Recents => b(c.show_recents),
         Key::WindowFan => b(c.window_fan),
         Key::Downloads => b(c.downloads_stack),
@@ -778,16 +790,19 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::ThisScreen => b(c.switcher_this_screen),
         Key::PerWindow => b(c.switcher_per_window),
         Key::WinSpotlight => b(c.win_spotlight),
+        Key::MiddleClickScreenshot => b(c.middle_click_screenshot),
         Key::BatteryPct => b(c.battery_percent),
         Key::SecondaryDocks => b(c.secondary_docks),
         Key::AiUsage => b(c.ai_usage),
         Key::ClaudeOAuth => b(c.claude_usage_oauth),
         Key::TrayIcons => b(c.tray_icons),
         Key::MenuBarSolid => b(c.menu_bar_solid),
+        Key::MenuBarAutoHide => b(c.menu_bar_auto_hide),
         Key::Genie => b(c.genie),
         Key::ReduceMotion => b(c.reduce_motion),
         Key::LiveGlass => b(c.live_glass),
         Key::LaunchBounce => b(c.launch_bounce),
+        Key::LaunchTransition => b(c.launch_transition),
         Key::WallpaperEnabled => b(c.wallpaper_enabled),
         Key::WallpaperShuffle => b(c.wallpaper_shuffle),
         Key::WallpaperForceOverride => b(c.wallpaper_force_override),
@@ -803,14 +818,15 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 46] = [
-    Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
+const ALL: [Key; 50] = [
+    Key::IconSize, Key::Magnify, Key::AutoHide, Key::AutoHideWhenMaximized, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::WinSpotlight, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::MenuBarSolid,
     Key::WallpaperEnabled, Key::WallpaperShuffle, Key::WallpaperForceOverride, Key::WallpaperInterval,
     Key::LaunchpadHideTools, Key::DynamicIsland, Key::IslandStyle,
+    Key::MenuBarAutoHide, Key::LaunchTransition, Key::MiddleClickScreenshot,
 ];
 
 fn id_of(k: Key) -> u32 {

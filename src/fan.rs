@@ -52,6 +52,8 @@ const GAP: f32 = 18.0; // lowest card corner to the top of the icon
 const LIFT: f32 = 30.0; // a hovered card moves out of the hand this far
 const MARGIN: f32 = 44.0; // room for shadows and the lift around the cards
 const CORNER: f32 = 12.0;
+const CLOSE_SZ: f32 = 20.0;
+const CLOSE_PAD: f32 = 8.0;
 const MAX_CARDS: usize = 9;
 const OPEN_SECS: f32 = 0.30;
 const LINGER_SECS: f32 = 0.28; // off the fan this long and it closes
@@ -127,6 +129,9 @@ struct Fan {
     closing: bool,
     motion: bool,
     hovered: Option<usize>,
+    hover_close: Option<usize>,
+    close_norm: Option<Pixmap>,
+    close_hot: Option<Pixmap>,
     top: Option<usize>, // drawn last: the hovered card, or the one settling back
     off_since: Option<Instant>,
     last: Instant,
@@ -225,6 +230,30 @@ fn fit(title: &str, font: Font, room: f32) -> String {
         }
     }
     String::new()
+}
+
+fn make_close_badge(s: f32, hot: bool) -> Option<Pixmap> {
+    let sz = (CLOSE_SZ * s).round().max(12.0) as u32;
+    let mut pm = Pixmap::new(sz, sz)?;
+    let c = sz as f32 / 2.0;
+    let r = c - 0.5;
+    if let Some(circle) = gfx::rrect(0.5, 0.5, sz as f32 - 1.0, sz as f32 - 1.0, r) {
+        let fill = if hot { paint_rgba(225, 55, 50, 245) } else { paint_rgba(28, 28, 32, 200) };
+        pm.fill_path(&circle, &fill, FillRule::Winding, Transform::identity(), None);
+        let st = Stroke { width: 1.0, ..Default::default() };
+        pm.stroke_path(&circle, &paint_rgba(255, 255, 255, if hot { 160 } else { 95 }), &st, Transform::identity(), None);
+    }
+    let arm = (4.2 * s).max(3.0);
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(c - arm, c - arm);
+    pb.line_to(c + arm, c + arm);
+    pb.move_to(c + arm, c - arm);
+    pb.line_to(c - arm, c + arm);
+    if let Some(x_path) = pb.finish() {
+        let st = Stroke { width: (1.7 * s).max(1.2), line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+        pm.stroke_path(&x_path, &paint_rgba(255, 255, 255, 245), &st, Transform::identity(), None);
+    }
+    Some(pm)
 }
 
 fn paint_rgba(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
@@ -350,6 +379,19 @@ impl Fan {
         pt.x >= -slack && pt.x <= w + slack && pt.y >= -slack && pt.y <= h + slack
     }
 
+    fn close_hit(&self, i: usize, p: &Pose, x: f32, y: f32) -> bool {
+        let (w, h) = self.card_size(i);
+        let Some(inv) = transform(p, w, h).invert() else { return false };
+        let mut pt = Point::from_xy(x, y);
+        inv.map_point(&mut pt);
+        let sz = CLOSE_SZ * self.s;
+        let pad = CLOSE_PAD * self.s;
+        let slack = 4.0 * self.s;
+        let left = w - pad - sz - slack;
+        let top = pad - slack;
+        pt.x >= left && pt.x <= w - pad + slack && pt.y >= top && pt.y <= pad + sz + slack
+    }
+
     /// The card under a window point, as drawn now, topmost first; slack px around each card counts too.
     fn card_at(&self, x: f32, y: f32, slack: f32) -> Option<usize> {
         self.order().into_iter().rev().find(|&i| self.contains(i, &self.pose(i), x, y, slack))
@@ -372,6 +414,8 @@ impl Fan {
         let s = r.scale.max(0.5);
         self.s = s;
         self.motion = r.motion;
+        self.close_norm = make_close_badge(s, false);
+        self.close_hot = make_close_badge(s, true);
         self.dock = r.dock;
         self.anchor = r.anchor;
         // back window on the left, the front one on the right and on top
@@ -438,6 +482,7 @@ impl Fan {
         self.open = if self.motion { 0.0 } else { 1.0 };
         self.closing = false;
         self.hovered = None;
+        self.hover_close = None;
         self.top = None;
         self.off_since = None;
         self.last = Instant::now();
@@ -452,6 +497,7 @@ impl Fan {
         }
         self.closing = true;
         self.hovered = None;
+        self.hover_close = None;
         if !self.motion {
             self.finish();
         }
@@ -516,9 +562,15 @@ impl Fan {
                 self.close();
             }
         }
-        let hov = if self.closing || self.open < 0.7 { None } else { self.hover_at((p.x - self.pos.0) as f32, (p.y - self.pos.1) as f32) };
+        let (wx, wy) = ((p.x - self.pos.0) as f32, (p.y - self.pos.1) as f32);
+        let hov = if self.closing || self.open < 0.7 { None } else { self.hover_at(wx, wy) };
         if hov != self.hovered {
             self.hovered = hov;
+            moving = true;
+        }
+        let hclose = hov.filter(|&i| self.close_hit(i, &self.pose(i), wx, wy));
+        if hclose != self.hover_close {
+            self.hover_close = hclose;
             moving = true;
         }
         if hov.is_some() {
@@ -566,6 +618,13 @@ impl Fan {
             }
             // the cards sit turned on the arc: anti-aliased sides, where draw_pixmap leaves them stair-stepped
             gfx::draw_pixmap_aa(pm, &c.img, a, FilterQuality::Bilinear, t);
+            let close_pm = if self.hover_close == Some(i) { self.close_hot.as_ref() } else { self.close_norm.as_ref() };
+            if let Some(cp) = close_pm {
+                let pad = CLOSE_PAD * self.s;
+                let ct = t.pre_translate(w - pad - cp.width() as f32, pad);
+                let ca = if self.hovered == Some(i) { a } else { a * 0.78 };
+                gfx::draw_pixmap_aa(pm, cp, ca, FilterQuality::Bilinear, ct);
+            }
         }
     }
 
@@ -576,6 +635,26 @@ impl Fan {
         // the lifted card is the one the user is looking at; else whatever is drawn under the pointer
         if let Some(i) = self.hovered.or_else(|| self.card_at(x, y, 0.0)) {
             let h = self.cards[i].hwnd;
+            if self.close_hit(i, &self.pose(i), x, y) {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                self.cards.remove(i);
+                self.hovered = None;
+                self.hover_close = None;
+                self.top = None;
+                if self.cards.is_empty() {
+                    self.finish();
+                } else {
+                    let ang = angles(self.cards.len());
+                    for (c, angle) in self.cards.iter_mut().zip(ang) {
+                        c.angle = angle;
+                    }
+                    self.drawn = false;
+                    self.render();
+                }
+                return;
+            }
             unsafe {
                 let _ = PostMessageW(HWND(self.dock as *mut _), WM_FAN_PICK, WPARAM(h as usize), LPARAM(0));
             }
@@ -629,7 +708,7 @@ pub fn start() {
         STATE.with(|st| {
             *st.borrow_mut() = Some(Fan {
                 hwnd, cards: Vec::new(), s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0), anchor: RECT::default(), low: 0.0,
-                open: 0.0, closing: false, motion: true, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0,
+                open: 0.0, closing: false, motion: true, hovered: None, hover_close: None, close_norm: None, close_hot: None, top: None, off_since: None, last: Instant::now(), dock: 0,
                 surface: None, drawn: false,
             })
         });
@@ -714,7 +793,7 @@ mod tests {
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1200, top: 1840, right: 1290, bottom: 1930 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            hovered: Some(2), top: Some(2), off_since: None, last: Instant::now(), dock: 0, surface: None, drawn: false,
+            hovered: Some(2), hover_close: None, close_norm: None, close_hot: None, top: Some(2), off_since: None, last: Instant::now(), dock: 0, surface: None, drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 2000 });
         f.open = 1.0;
@@ -740,7 +819,7 @@ mod tests {
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1000, top: 1400, right: 1060, bottom: 1460 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, surface: None, drawn: false,
+            hovered: None, hover_close: None, close_norm: None, close_hot: None, top: None, off_since: None, last: Instant::now(), dock: 0, surface: None, drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 1600 });
         f.open = 1.0;

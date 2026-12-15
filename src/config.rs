@@ -25,6 +25,8 @@ pub struct Config {
     pub icon_tiles: bool,
     /// Slide the dock away until the pointer touches the bottom edge (no space reserved for it).
     pub auto_hide: bool,
+    /// Automatically hide the dock when the foreground window on its monitor is maximized.
+    pub auto_hide_when_maximized: bool,
     /// Red unread badges from window titles and Action Center toasts.
     pub badges: bool,
     /// Host the notification-area icons behind a ^ item in the menu bar.
@@ -32,6 +34,8 @@ pub struct Config {
     /// A maximized window under the menu bar turns the bar solid (dark or light by theme), as macOS does; off keeps
     /// the bar as it is over every window.
     pub menu_bar_solid: bool,
+    /// Automatically hide the top menu bar until the pointer touches the top edge of the screen.
+    pub menu_bar_auto_hide: bool,
     /// Claude Code / Codex token burn and limits in the menu bar, read from their local logs.
     pub ai_usage: bool,
     /// Tokens per 5-hour Claude block that count as 100% (Claude Code logs no limit itself). None = no %.
@@ -50,6 +54,8 @@ pub struct Config {
     pub window_fan: bool,
     /// A tap of the Windows key opens Spotlight instead of Start.
     pub win_spotlight: bool,
+    /// Middle-click anywhere to trigger Windows screen snip (ms-screenclip:).
+    pub middle_click_screenshot: bool,
     /// Christmas touches (snow, festive dock dots, calendar countdown): "auto" (December only), "on", "off"
     pub seasonal: String,
     /// snow drifting through the menu bar while the Christmas theme is on
@@ -86,6 +92,8 @@ pub struct Config {
     pub live_glass: bool,
     /// An app's icon bounces while it starts, as on macOS (#18: some want it still).
     pub launch_bounce: bool,
+    /// Play open/close transition animations for apps / Launchpad.
+    pub launch_transition: bool,
     /// A colour laid over the dock's glass: "none" (clear, the default), "auto" (dark in Windows dark mode,
     /// light otherwise), "dark", "light" or "color" (dock_tint_color).
     pub dock_tint: String,
@@ -231,7 +239,6 @@ impl Default for Config {
                 r"shell:AppsFolder\Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
                 r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
                 r"shell:AppsFolder\Microsoft.VisualStudioCode",
-                r"shell:AppsFolder\com.squirrel.Discord.Discord",
                 r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
             ]
             .iter()
@@ -245,9 +252,11 @@ impl Default for Config {
             genie: true,
             icon_tiles: true,
             auto_hide: false,
+            auto_hide_when_maximized: false,
             badges: true,
             tray_icons: true,
             menu_bar_solid: false,
+            menu_bar_auto_hide: false,
             ai_usage: true,
             claude_limit_5h: None,
             claude_usage_oauth: false,
@@ -257,9 +266,10 @@ impl Default for Config {
             update_check: true,
             window_fan: true,
             win_spotlight: false,
+            middle_click_screenshot: false,
             seasonal: "auto".into(),
             snow: true,
-            downloads_stack: true,
+            downloads_stack: false,
             dock_batteries: true,
             desktop_widgets: true,
             app_switcher: true,
@@ -274,6 +284,7 @@ impl Default for Config {
             reduce_motion: false,
             live_glass: true,
             launch_bounce: true,
+            launch_transition: true,
             dock_tint: "none".into(),
             dock_tint_color: "blue".into(),
             dock_tint_strength: 0.35,
@@ -329,15 +340,18 @@ impl Config {
         b("Genie", &mut c.genie);
         b("IconTiles", &mut c.icon_tiles);
         b("AutoHide", &mut c.auto_hide);
+        b("AutoHideWhenMaximized", &mut c.auto_hide_when_maximized);
         b("Badges", &mut c.badges);
         b("TrayIcons", &mut c.tray_icons);
         b("MenuBarSolidWhenMaximized", &mut c.menu_bar_solid);
+        b("MenuBarAutoHide", &mut c.menu_bar_auto_hide);
         b("AiUsage", &mut c.ai_usage);
         b("ClaudeUsageOAuth", &mut c.claude_usage_oauth);
         b("ShowRecents", &mut c.show_recents);
         b("UpdateCheck", &mut c.update_check);
         b("WindowFan", &mut c.window_fan);
         b("WinKeySpotlight", &mut c.win_spotlight);
+        b("MiddleClickScreenshot", &mut c.middle_click_screenshot);
         b("Snow", &mut c.snow);
         b("DownloadsStack", &mut c.downloads_stack);
         b("DockBatteries", &mut c.dock_batteries);
@@ -352,6 +366,7 @@ impl Config {
         b("DockLiquidGlass", &mut c.live_glass);
         b("LiveGlass", &mut c.live_glass);
         b("LaunchBounce", &mut c.launch_bounce);
+        b("LaunchTransition", &mut c.launch_transition);
         b("WallpaperEnabled", &mut c.wallpaper_enabled);
         b("WallpaperShuffle", &mut c.wallpaper_shuffle);
         b("WallpaperForceOverride", &mut c.wallpaper_force_override);
@@ -509,6 +524,10 @@ impl Config {
         m.insert("LaunchpadHideTools".into(), json!(self.launchpad_hide_tools));
         m.insert("DynamicIsland".into(), json!(self.dynamic_island));
         m.insert("IslandStyle".into(), json!(self.island_style));
+        m.insert("AutoHideWhenMaximized".into(), json!(self.auto_hide_when_maximized));
+        m.insert("MenuBarAutoHide".into(), json!(self.menu_bar_auto_hide));
+        m.insert("LaunchTransition".into(), json!(self.launch_transition));
+        m.insert("MiddleClickScreenshot".into(), json!(self.middle_click_screenshot));
         Value::Object(m)
     }
 

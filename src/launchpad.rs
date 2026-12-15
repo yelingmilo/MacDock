@@ -153,6 +153,15 @@ impl App {
 }
 
 pub(crate) static CATALOG: Mutex<Vec<App>> = Mutex::new(Vec::new());
+
+/// Release cached 96x96 icon bitmaps when Launchpad / Apps closes so idle memory stays minimal.
+pub(crate) fn trim_icons() {
+    if let Ok(mut cat) = CATALOG.lock() {
+        for a in cat.iter_mut() {
+            a.icon = None;
+        }
+    }
+}
 static LOADING: AtomicBool = AtomicBool::new(false);
 static HIDE_TOOLS: AtomicBool = AtomicBool::new(true);
 /// the open panel's window, which the worker tells about new data (0 = none)
@@ -839,6 +848,8 @@ impl Content for Launchpad {
 
     fn closing(&mut self) {
         NOTIFY.store(0, Ordering::Relaxed);
+        self.apps.clear();
+        trim_icons();
     }
 
     fn data(&mut self) {
