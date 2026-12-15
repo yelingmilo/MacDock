@@ -153,6 +153,15 @@ impl App {
 }
 
 pub(crate) static CATALOG: Mutex<Vec<App>> = Mutex::new(Vec::new());
+static NO_ICON: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+
+fn no_icon_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    NO_ICON.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn has_visible_icon(pm: &Pixmap) -> bool {
+    pm.data().chunks_exact(4).any(|px| px[3] > 0)
+}
 
 /// Release cached 96x96 icon bitmaps when Launchpad / Apps closes so idle memory stays minimal.
 pub(crate) fn trim_icons() {
@@ -167,7 +176,7 @@ static HIDE_TOOLS: AtomicBool = AtomicBool::new(true);
 /// the open panel's window, which the worker tells about new data (0 = none)
 pub(crate) static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
-pub(crate) const ICON_PX: u32 = 96;
+pub(crate) const ICON_PX: u32 = 72;
 
 /// Update whether system micro-tools & CLI clutter are hidden from Launchpad/Apps, and refresh the catalog.
 pub(crate) fn set_hide_tools(hide: bool) {
@@ -415,9 +424,14 @@ pub(crate) fn refresh() {
         }
         let list = enumerate();
         {
+            let skip = no_icon_set().lock().unwrap();
             let mut cat = CATALOG.lock().unwrap();
             let old: std::collections::HashMap<String, Option<Arc<Pixmap>>> = cat.drain(..).map(|a| (a.spec, a.icon)).collect();
-            *cat = list.into_iter().map(|(name, spec)| App { icon: old.get(&spec).cloned().flatten(), name, spec }).collect();
+            *cat = list
+                .into_iter()
+                .filter(|(_, spec)| !skip.contains(spec))
+                .map(|(name, spec)| App { icon: old.get(&spec).cloned().flatten(), name, spec })
+                .collect();
         }
         notify();
         let todo: Vec<String> = CATALOG.lock().unwrap().iter().filter(|a| a.icon.is_none()).map(|a| a.spec.clone()).collect();
@@ -425,13 +439,16 @@ pub(crate) fn refresh() {
             let pm = if spec == "macdock:settings" {
                 std::env::current_exe().ok().and_then(|e| crate::shell::icon(&e.to_string_lossy(), ICON_PX))
             } else {
-                crate::shell::icon(spec, ICON_PX)
+                crate::shell::icon(spec, ICON_PX).filter(has_visible_icon)
             };
             if let Some(pm) = pm {
                 let pm = Arc::new(pm);
                 if let Some(a) = CATALOG.lock().unwrap().iter_mut().find(|a| &a.spec == spec) {
                     a.icon = Some(pm);
                 }
+            } else if spec != "macdock:settings" {
+                no_icon_set().lock().unwrap().insert(spec.clone());
+                CATALOG.lock().unwrap().retain(|a| &a.spec != spec);
             }
             if i % 14 == 13 {
                 notify();
@@ -850,6 +867,7 @@ impl Content for Launchpad {
         NOTIFY.store(0, Ordering::Relaxed);
         self.apps.clear();
         trim_icons();
+        crate::gfx::trim_working_set();
     }
 
     fn data(&mut self) {

@@ -752,7 +752,10 @@ impl Flyout {
         unsafe {
             let use_motion = if self.kind == crate::menubar::Extra::Launchpad { launch_motion() } else { motion() };
             if !use_motion || IsIconic(self.hwnd).as_bool() {
+                self.surface = None;
+                self.stage_pm = None;
                 let _ = DestroyWindow(self.hwnd);
+                gfx::trim_working_set();
                 return;
             }
             // fade out like a macOS menu: clicks go through it meanwhile, and its own thread destroys it after
@@ -771,6 +774,8 @@ impl Flyout {
             unsafe {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            gfx::trim_working_set();
         });
     }
 

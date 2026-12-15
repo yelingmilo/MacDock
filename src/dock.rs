@@ -876,6 +876,13 @@ impl Dock {
             }
             self.awake = false;
             self.surface = None; // its pixels are big; it comes back on the next frame
+            self.behind = None;
+            self.glass_layer = None;
+            self.over = None;
+            self.wall_strip = None;
+            self.frost = None;
+            self.glass = None;
+            gfx::trim_working_set();
         } else {
             self.wake();
         }
@@ -899,7 +906,7 @@ impl Dock {
         let pm = self.app_icon_uncached(key, spec, exe)?;
         DONE.with(|d| {
             let mut d = d.borrow_mut();
-            if d.len() >= 400 {
+            if d.len() >= 96 {
                 d.clear();
             }
             d.insert(ck, pm.clone());
@@ -2636,7 +2643,11 @@ impl Dock {
                 self.preview_timer = false;
                 self.wake();
             }
-            DockEv::GlassCold => self.glass_tick(),
+            DockEv::GlassCold => {
+                self.glass_tick();
+                self.over = None;
+                gfx::trim_working_set();
+            }
             DockEv::Edge => {
                 if !self.hidden && ((self.hide > 0.0 && self.at_bottom_edge()) || (self.hide < 1.0 && !self.awake)) {
                     self.wake();

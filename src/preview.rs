@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-    SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HBRUSH, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+    SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, HBRUSH, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -115,7 +115,7 @@ pub fn show(
     let fit_w = ((available - gap * (count - 1)) / count).max(80);
     let card_w = ((CARD_W as f32 * scale).round() as i32).clamp(80, fit_w);
     let image_h = ((card_w as f32) * 9.0 / 16.0).round() as i32;
-    let card_h = image_h + title_h;
+    let card_h = title_h + image_h + border * 2;
     let total_w = count * card_w + (count - 1) * gap + pad * 2;
     let total_h = pad * 2 + card_h;
 
@@ -144,15 +144,16 @@ pub fn show(
         };
         let image = RECT {
             left: card.left + border,
-            top: card.top + border,
+            top: card.top + border + title_h,
             right: card.right - border,
-            bottom: card.top + border + image_h,
+            bottom: card.top + border + title_h + image_h,
         };
+        let close_y = card.top + border + ((title_h - close_px) / 2).max(0);
         let close = RECT {
-            left: image.right - close_px - 6,
-            top: image.top + 6,
-            right: image.right - 6,
-            bottom: image.top + 6 + close_px,
+            left: card.right - border - close_px - 2,
+            top: close_y,
+            right: card.right - border - 2,
+            bottom: (close_y + close_px).min(image.top),
         };
         // A window can be listed yet not thumbnailable: an elevated window DWM
         // refuses, a minimized one whose source size is 0x0, or a hand-raised
@@ -253,6 +254,7 @@ pub fn hide() {
                 LPARAM(0),
             );
         }
+        crate::gfx::trim_working_set();
     }
 }
 
@@ -554,24 +556,26 @@ unsafe fn paint(hwnd: HWND) {
                         );
                     }
                 }
-                // Each card carries its own window title, truncated.
+                // Header strip above the thumbnail: title on the left, close button on the right
+                // (kept outside `card.image` so DWM thumbnail composition never covers the × button).
+                let b = (BORDER as f32 * preview.scale).round().max(1.0) as i32;
                 let mut title: Vec<u16> = card.title.encode_utf16().collect();
                 let mut title_rect = RECT {
-                    left: card.card.left + 8,
-                    top: card.image.bottom,
-                    right: card.card.right - 8,
-                    bottom: card.card.bottom,
+                    left: card.card.left + b + 8,
+                    top: card.card.top + b,
+                    right: (card.close.left - 4).max(card.card.left + b + 8),
+                    bottom: card.image.top,
                 };
                 let _ = SetTextColor(hdc, COLORREF(0x00ECECEC));
                 let _ = DrawTextW(
                     hdc,
                     &mut title,
                     &mut title_rect,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                // The card's own close button, top-right of the image.
+                // The card's own close button, top-right of the header strip (BGR COLORREF).
                 let close_hot = preview.hover_close == Some(i);
-                fill(hdc, &card.close, if close_hot { 0x00602020 } else { 0x00373737 });
+                fill(hdc, &card.close, if close_hot { 0x003838D4 } else { 0x00373737 });
                 let mut mark: Vec<u16> = "×".encode_utf16().collect();
                 let mut mark_rect = card.close;
                 let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));

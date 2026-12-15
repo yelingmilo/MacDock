@@ -712,6 +712,7 @@ impl MenuBar {
                 if self.auto_hide_opt {
                     let _ = KillTimer(self.hwnd, TIMER_AUTO_HIDE);
                 }
+                crate::gfx::trim_working_set();
             } else {
                 if self.primary {
                     SetTimer(self.hwnd, TIMER_TICK, 1000, None);
