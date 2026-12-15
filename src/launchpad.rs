@@ -176,7 +176,7 @@ static HIDE_TOOLS: AtomicBool = AtomicBool::new(true);
 /// the open panel's window, which the worker tells about new data (0 = none)
 pub(crate) static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
-pub(crate) const ICON_PX: u32 = 96;
+pub(crate) const ICON_PX: u32 = 72;
 
 /// Update whether system micro-tools & CLI clutter are hidden from Launchpad/Apps, and refresh the catalog.
 pub(crate) fn set_hide_tools(hide: bool) {
@@ -867,6 +867,7 @@ impl Content for Launchpad {
         NOTIFY.store(0, Ordering::Relaxed);
         self.apps.clear();
         trim_icons();
+        crate::gfx::trim_working_set();
     }
 
     fn data(&mut self) {
