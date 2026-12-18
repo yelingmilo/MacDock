@@ -6,6 +6,13 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-18
+
+### Added
+- Power button tile in the Dock with a quick menu for Sleep, Restart, Shut Down, and Lock Screen.
+- Manual shortcut pinning from the Dock context menu (`Add Shortcut…`).
+- Hide Desktop Icons toggle in the Dock context menu and Settings → Desktop.
+
 ## [0.8.0] - 2026-12-12
 
 ### Added
