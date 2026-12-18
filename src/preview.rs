@@ -50,8 +50,10 @@ struct Card {
     card: RECT,
     /// Where the thumbnail (or the fallback plate) is drawn.
     image: RECT,
-    /// The card's own close button, top-right of the image.
+    /// The card's own close button, top-right of the title strip.
     close: RECT,
+    /// Generous hit-test target covering the close button and its surrounding title-strip corner.
+    close_hit: RECT,
     title: String,
 }
 
@@ -65,6 +67,8 @@ struct Preview {
     hover: Option<usize>,
     /// Card whose close button is under the cursor.
     hover_close: Option<usize>,
+    /// Card whose close button was pressed on WM_LBUTTONDOWN.
+    pressed_close: Option<usize>,
 }
 
 /// Show live DWM thumbnails for up to five source windows, one card each.
@@ -154,6 +158,12 @@ pub fn show(
             right: card.right - 4,
             bottom: (close_y + close_px).min(image.top),
         };
+        let close_hit = RECT {
+            left: (close.left - 6).max(card.left),
+            top: card.top,
+            right: card.right,
+            bottom: image.top,
+        };
         // A window can be listed yet not thumbnailable: an elevated window DWM
         // refuses, a minimized one whose source size is 0x0, or a hand-raised
         // thumbnail that fails to update. Keep the card and draw its icon and
@@ -190,6 +200,7 @@ pub fn show(
             card,
             image,
             close,
+            close_hit,
             title,
         });
     }
@@ -219,6 +230,7 @@ pub fn show(
             scale,
             hover: None,
             hover_close: None,
+            pressed_close: None,
         });
     });
     unsafe {
@@ -361,7 +373,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let hover_close = preview
                         .cards
                         .iter()
-                        .position(|c| inside(c.close, x, y));
+                        .position(|c| inside(c.close_hit, x, y));
                     if preview.hover != hover || preview.hover_close != hover_close {
                         preview.hover = hover;
                         preview.hover_close = hover_close;
@@ -391,17 +403,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             notify_dock();
         }
+        WM_LBUTTONDOWN => {
+            let x = (lp.0 & 0xFFFF) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            STATE.with(|state| {
+                if let Some(preview) = state.borrow_mut().as_mut() {
+                    preview.pressed_close = preview
+                        .cards
+                        .iter()
+                        .position(|c| inside(c.close_hit, x, y));
+                }
+            });
+            return LRESULT(0);
+        }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut action = None;
             STATE.with(|state| {
-                let state = state.borrow();
-                let Some(preview) = state.as_ref() else {
+                let mut state = state.borrow_mut();
+                let Some(preview) = state.as_mut() else {
                     return;
                 };
-                for card in &preview.cards {
-                    if inside(card.close, x, y) || (msg == WM_MBUTTONUP && inside(card.card, x, y)) {
+                let pressed_close = preview.pressed_close.take();
+                for (idx, card) in preview.cards.iter().enumerate() {
+                    let hit_close = inside(card.close_hit, x, y)
+                        || (msg == WM_LBUTTONUP && pressed_close == Some(idx) && inside(card.card, x, y));
+                    if hit_close || (msg == WM_MBUTTONUP && inside(card.card, x, y)) {
                         action = Some((card.hwnd, true));
                         return;
                     }
@@ -414,7 +442,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if target != 0 && IsWindow(HWND(target as *mut _)).as_bool() {
                     let target = HWND(target as *mut _);
                     if close_target {
-                        let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        crate::shell::close(target);
                     } else {
                         if IsIconic(target).as_bool() {
                             // ShowWindowAsync: a plain ShowWindow waits until the app answers, and a

@@ -636,9 +636,7 @@ impl Fan {
         if let Some(i) = self.hovered.or_else(|| self.card_at(x, y, 0.0)) {
             let h = self.cards[i].hwnd;
             if self.close_hit(i, &self.pose(i), x, y) {
-                unsafe {
-                    let _ = PostMessageW(HWND(h as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                crate::shell::close(HWND(h as *mut _));
                 self.cards.remove(i);
                 self.hovered = None;
                 self.hover_close = None;
@@ -677,6 +675,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN => return LRESULT(0),
         WM_LBUTTONUP => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
             with(|f| f.click(x, y));

@@ -654,7 +654,18 @@ mod tests {
 
 pub fn close(h: HWND) {
     unsafe {
-        let _ = PostMessageW(h, WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0));
+        if !IsWindow(h).as_bool() {
+            return;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        let target = if !root.0.is_null() && IsWindow(root).as_bool() { root } else { h };
+        let style = GetWindowLongW(target, GWL_STYLE) as u32;
+        if (style & WS_SYSMENU.0) != 0 {
+            if PostMessageW(target, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(SC_CLOSE as usize), LPARAM(0)).is_ok() {
+                return;
+            }
+        }
+        let _ = PostMessageW(target, WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0));
     }
 }
 
