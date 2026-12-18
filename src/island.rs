@@ -48,6 +48,7 @@ pub enum IslandEv {
     RightUp,
     Timer(usize),
     DropFiles(Vec<String>),
+    Wheel(i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +56,16 @@ enum Tab {
     Media,
     Pomodoro,
     Shelf,
+    Notes,
+}
+
+impl Tab {
+    fn step(self, dir: i32) -> Self {
+        let all = [Tab::Media, Tab::Pomodoro, Tab::Shelf, Tab::Notes];
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0) as i32;
+        let next = (idx + dir).rem_euclid(all.len() as i32) as usize;
+        all[next]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +74,7 @@ enum Hud {
     Charging(u8, bool),
     ShelfAdded(usize),
     PomodoroDone,
+    Copied,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +100,8 @@ const ID_TAB_SHELF: u32 = 12;
 const ID_MEDIA_PREV: u32 = 20;
 const ID_MEDIA_PLAY: u32 = 21;
 const ID_MEDIA_NEXT: u32 = 22;
+const ID_MEDIA_SOURCE: u32 = 23;
+const ID_MEDIA_SEEK: u32 = 24;
 const ID_POMO_TOGGLE: u32 = 30;
 const ID_POMO_RESET: u32 = 31;
 const ID_POMO_5: u32 = 32;
@@ -95,6 +109,9 @@ const ID_POMO_15: u32 = 33;
 const ID_POMO_25: u32 = 34;
 const ID_SHELF_COPY: u32 = 40;
 const ID_SHELF_CLEAR: u32 = 41;
+const ID_TAB_NOTES: u32 = 14;
+const ID_NOTES_EDIT: u32 = 55;
+const ID_NOTES_COPY: u32 = 56;
 
 /// Critically/slightly under-damped 1D spring for fluid macOS/iOS capsule morphing.
 #[derive(Clone, Copy, Debug)]
@@ -285,6 +302,7 @@ pub struct Island {
     shelf: Vec<String>,
     shelf_copied_until: Option<Instant>,
 
+
     hits: Vec<Hit>,
     win_x: i32,
     win_y: i32,
@@ -364,6 +382,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             push(Ev::Island(IslandEv::RightUp));
             return LRESULT(0);
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if delta != 0 {
+                push(Ev::Island(IslandEv::Wheel(delta)));
+            }
+            return LRESULT(0);
+        }
         WM_TIMER => {
             push(Ev::Island(IslandEv::Timer(wparam.0)));
             return LRESULT(0);
@@ -436,6 +461,7 @@ impl Island {
             pomo: Pomodoro::new(25),
             shelf: Vec::new(),
             shelf_copied_until: None,
+
             hits: Vec::new(),
             win_x: 0,
             win_y: 0,
@@ -642,7 +668,20 @@ impl Island {
                 let pressed = self.pressed_id.take();
                 if let Some(id) = hit {
                     if pressed.is_none() || pressed == Some(id) {
-                        self.on_click(id);
+                        if id == ID_MEDIA_SEEK {
+                            if let Some(hr) = self.hits.iter().find(|h| h.id == ID_MEDIA_SEEK).copied() {
+                                let ratio = ((dx - hr.x) / hr.w.max(1.0)).clamp(0.0, 1.0);
+                                if let Some(m) = self.media.as_mut() {
+                                    if m.dur_ms > 0 {
+                                        m.pos_ms = (m.dur_ms as f64 * ratio as f64).round() as u64;
+                                        m.updated_at = Instant::now();
+                                    }
+                                }
+                                widget_data::media_seek(ratio);
+                            }
+                        } else {
+                            self.on_click(id);
+                        }
                     }
                 }
                 self.draw();
@@ -674,6 +713,22 @@ impl Island {
                     self.draw();
                 }
             }
+            IslandEv::Wheel(delta) => {
+                let dir = if delta > 0 { 1 } else { -1 };
+                if self.expanded {
+                    // Scroll up/down smoothly cycles tabs when expanded
+                    self.tab = self.tab.step(-dir);
+                    self.draw();
+                } else {
+                    // Scroll up/down smoothly adjusts system volume with live HUD
+                    let cur = self.last_vol.or_else(crate::sysctl::volume).unwrap_or(0.5);
+                    let next = (cur + dir as f32 * 0.04).clamp(0.0, 1.0);
+                    crate::sysctl::set_volume(next);
+                    self.last_vol = Some(next);
+                    self.show_hud(Hud::Volume(next), 1600);
+                    self.draw();
+                }
+            }
         }
     }
 
@@ -700,9 +755,20 @@ impl Island {
             ID_TAB_MEDIA => self.tab = Tab::Media,
             ID_TAB_POMO => self.tab = Tab::Pomodoro,
             ID_TAB_SHELF => self.tab = Tab::Shelf,
+            ID_TAB_NOTES => self.tab = Tab::Notes,
+            ID_NOTES_EDIT => {
+                widget_data::edit_file(&widget_data::notes_path(), "");
+            }
+            ID_NOTES_COPY => {
+                let (text, _) = widget_data::notes();
+                if !text.trim().is_empty() && crate::shell::copy_text(&text) {
+                    self.show_hud(Hud::Copied, 1200);
+                }
+            }
             ID_MEDIA_PREV => widget_data::media_cmd(0),
             ID_MEDIA_PLAY => widget_data::media_cmd(1),
             ID_MEDIA_NEXT => widget_data::media_cmd(2),
+            ID_MEDIA_SOURCE => widget_data::media_cycle_source(1),
             ID_POMO_TOGGLE => {
                 self.pomo.toggle();
                 self.sync_targets();
@@ -1034,6 +1100,10 @@ impl Island {
                     draw_glyph(pm, (x + 18.0) * d, cy * d, '\u{EA8F}', 13.0 * d, (255, 159, 10));
                     draw_text_mid(pm, (x + 34.0) * d, cy * d, t("Focus Complete!"), 12.0 * d, 600, (255, 220, 160), Some((w - 48.0) * d));
                 }
+                Hud::Copied => {
+                    draw_glyph(pm, (x + 18.0) * d, cy * d, '\u{E73E}', 13.0 * d, (52, 211, 106));
+                    draw_text_mid(pm, (x + 34.0) * d, cy * d, t("Copied to clipboard"), 12.0 * d, 600, (210, 250, 220), Some((w - 48.0) * d));
+                }
             }
             return;
         }
@@ -1093,10 +1163,11 @@ impl Island {
             (ID_TAB_MEDIA, Tab::Media, t("Music")),
             (ID_TAB_POMO, Tab::Pomodoro, t("Focus")),
             (ID_TAB_SHELF, Tab::Shelf, t("Shelf")),
+            (ID_TAB_NOTES, Tab::Notes, t("Notes")),
         ];
-        let mut tx = x + 14.0;
+        let mut tx = x + 12.0;
         for (id, tab, label) in tabs {
-            let tw = (measure_w(label, 11.5 * d, 600) / d + 20.0).max(56.0);
+            let tw = (measure_w(label, 11.0 * d, 600) / d + 16.0).max(48.0);
             self.hits.push(Hit { id, x: tx, y: tab_y, w: tw, h: tab_h });
             let active = self.tab == tab;
             let hov = self.hover_id == Some(id);
@@ -1113,7 +1184,7 @@ impl Island {
             let fg = if active { (255, 255, 255) } else { (175, 182, 196) };
             let lw = measure_w(label, 11.5 * d, 600);
             draw_text_mid(pm, (tx + tw / 2.0) * d - lw / 2.0, (tab_y + tab_h / 2.0) * d, label, 11.5 * d, 600, fg, None);
-            tx += tw + 6.0;
+            tx += tw + 4.0;
         }
 
         // Collapse button (top-right)
@@ -1132,27 +1203,29 @@ impl Island {
             Tab::Media => self.draw_tab_media(pm, x + 16.0, body_y, w - 32.0, body_h),
             Tab::Pomodoro => self.draw_tab_pomo(pm, x + 16.0, body_y, w - 32.0, body_h),
             Tab::Shelf => self.draw_tab_shelf(pm, x + 16.0, body_y, w - 32.0, body_h),
+            Tab::Notes => self.draw_tab_notes(pm, x + 16.0, body_y, w - 32.0, body_h),
         }
     }
 
     fn draw_tab_media(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
         let d = self.dpi;
-        let art_sz = 64.0;
-        let ay = y + (h - art_sz) / 2.0;
+        let has_seek = self.media.as_ref().is_some_and(|m| m.dur_ms > 0);
+        let art_sz = if has_seek { 58.0 } else { 64.0 };
+        let ay = if has_seek { y + 4.0 } else { y + (h - art_sz) / 2.0 };
 
         if let Some(ref m) = self.media {
             if let Some(ref art) = m.art {
-                draw_rounded_image(pm, art, x * d, ay * d, art_sz * d, 12.0 * d);
+                draw_rounded_image(pm, art, x * d, ay * d, art_sz * d, 11.0 * d);
             } else {
-                fill_rrect(pm, x * d, ay * d, art_sz * d, art_sz * d, 12.0 * d, (self.accent.0, self.accent.1, self.accent.2, 160));
-                draw_glyph(pm, (x + art_sz / 2.0) * d, (ay + art_sz / 2.0) * d, '\u{E8D6}', 24.0 * d, (255, 255, 255));
+                fill_rrect(pm, x * d, ay * d, art_sz * d, art_sz * d, 11.0 * d, (self.accent.0, self.accent.1, self.accent.2, 160));
+                draw_glyph(pm, (x + art_sz / 2.0) * d, (ay + art_sz / 2.0) * d, '\u{E8D6}', 22.0 * d, (255, 255, 255));
             }
             let tx = x + art_sz + 14.0;
             let tw = (w - art_sz - 16.0).max(100.0);
-            draw_text_mid(pm, tx * d, (ay + 14.0) * d, &m.title, 14.0 * d, 600, (248, 250, 255), Some((tw - 34.0) * d));
-            draw_text_mid(pm, tx * d, (ay + 33.0) * d, &m.artist, 11.5 * d, 400, (165, 173, 188), Some((tw - 10.0) * d));
+            draw_text_mid(pm, tx * d, (ay + 12.0) * d, &m.title, 13.5 * d, 600, (248, 250, 255), Some((tw - 34.0) * d));
+            draw_text_mid(pm, tx * d, (ay + 29.0) * d, &m.artist, 11.0 * d, 400, (165, 173, 188), Some((tw - 10.0) * d));
             if m.playing {
-                draw_eq(pm, (x + w - 26.0) * d, (ay + 14.0) * d, self.eq_phase, self.accent, d, 4);
+                draw_eq(pm, (x + w - 26.0) * d, (ay + 12.0) * d, self.eq_phase, self.accent, d, 4);
             }
         } else {
             fill_rrect(pm, x * d, ay * d, art_sz * d, art_sz * d, 12.0 * d, (255, 255, 255, 20));
@@ -1164,8 +1237,8 @@ impl Island {
 
         // Transport controls (Prev / Play-Pause / Next)
         let playing = self.media.as_ref().is_some_and(|m| m.playing);
-        let btn_y = ay + 44.0;
-        let btn_sz = 30.0;
+        let btn_y = if has_seek { ay + 40.0 } else { ay + 44.0 };
+        let btn_sz = if has_seek { 28.0 } else { 30.0 };
         let bx0 = x + art_sz + 14.0;
         let btns = [
             (ID_MEDIA_PREV, '\u{E892}', bx0),
@@ -1184,6 +1257,58 @@ impl Island {
             fill_rrect(pm, bx * d, btn_y * d, btn_sz * d, btn_sz * d, 15.0 * d, bg);
             let fg = if primary { (16, 18, 24) } else { (240, 244, 252) };
             draw_glyph(pm, (bx + btn_sz / 2.0) * d, (btn_y + btn_sz / 2.0) * d, glyph, 12.5 * d, fg);
+        }
+
+        // Source-switcher pill on the right when multiple players are active
+        if let Some(ref m) = self.media {
+            if m.session_count > 1 {
+                let raw_name = if m.source_name.is_empty() { "Source" } else { &m.source_name };
+                let short: String = raw_name.chars().take(10).collect();
+                let lbl = format!("⇄ {short}");
+                let lw = (measure_w(&lbl, 10.5 * d, 600) / d + 16.0).clamp(58.0, 120.0);
+                let sx = x + w - lw;
+                let sy = btn_y + 4.0;
+                let sh = 22.0;
+                self.hits.push(Hit { id: ID_MEDIA_SOURCE, x: sx, y: sy, w: lw, h: sh });
+                let hov = self.hover_id == Some(ID_MEDIA_SOURCE);
+                fill_rrect(pm, sx * d, sy * d, lw * d, sh * d, 11.0 * d, (255, 255, 255, if hov { 42 } else { 20 }));
+                draw_text_mid(pm, (sx + 8.0) * d, (sy + sh / 2.0) * d, &lbl, 10.5 * d, 600, (220, 228, 242), Some((lw - 14.0) * d));
+            }
+        }
+
+        // Interactive SMTC seek bar & timestamps
+        if let Some(ref m) = self.media {
+            if m.dur_ms > 0 {
+                let pos_ms = if m.playing {
+                    (m.pos_ms + m.updated_at.elapsed().as_millis() as u64).min(m.dur_ms)
+                } else {
+                    m.pos_ms.min(m.dur_ms)
+                };
+                let ratio = (pos_ms as f32 / m.dur_ms as f32).clamp(0.0, 1.0);
+                let cur_s = fmt_time(pos_ms);
+                let dur_s = fmt_time(m.dur_ms);
+                let row_y = y + 83.0;
+                let cur_w = (measure_w(&cur_s, 10.0 * d, 500) / d).max(28.0);
+                let dur_w = (measure_w(&dur_s, 10.0 * d, 500) / d).max(28.0);
+                let bar_x = x + cur_w + 8.0;
+                let bar_w = (w - cur_w - dur_w - 16.0).max(60.0);
+                let bar_h = 4.5;
+                let hov = self.hover_id == Some(ID_MEDIA_SEEK);
+                let track_h = if hov { 6.5 } else { bar_h };
+                let track_y = row_y - track_h / 2.0;
+
+                draw_text_mid(pm, x * d, row_y * d, &cur_s, 10.0 * d, 500, (175, 184, 200), None);
+                draw_text_mid(pm, (x + w - dur_w) * d, row_y * d, &dur_s, 10.0 * d, 500, (150, 160, 178), None);
+                // Generous vertical hit region around the thin progress bar
+                self.hits.push(Hit { id: ID_MEDIA_SEEK, x: bar_x, y: row_y - 9.0, w: bar_w, h: 18.0 });
+                fill_rrect(pm, bar_x * d, track_y * d, bar_w * d, track_h * d, (track_h / 2.0) * d, (255, 255, 255, 38));
+                let fill_w = (bar_w * ratio).max(track_h);
+                fill_rrect(pm, bar_x * d, track_y * d, fill_w * d, track_h * d, (track_h / 2.0) * d, (self.accent.0, self.accent.1, self.accent.2, 245));
+                if hov {
+                    let knob_x = (bar_x + bar_w * ratio).clamp(bar_x, bar_x + bar_w);
+                    fill_circle(pm, knob_x * d, row_y * d, 5.5 * d, (255, 255, 255, 255));
+                }
+            }
         }
     }
 
@@ -1286,6 +1411,60 @@ impl Island {
         let s2 = t("Clear Shelf");
         let sw2 = measure_w(s2, 12.0 * d, 600);
         draw_text_mid(pm, (rx + bw2 / 2.0) * d - sw2 / 2.0, (by + bh / 2.0) * d, s2, 12.0 * d, 600, (235, 240, 248), None);
+    }
+
+    fn draw_tab_notes(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
+        let d = self.dpi;
+        let (note_arc, _) = widget_data::notes();
+        let lines: Vec<&str> = note_arc.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect();
+
+        if lines.is_empty() {
+            fill_rrect(pm, x * d, (y + 4.0) * d, w * d, (h - 32.0) * d, 10.0 * d, (255, 255, 255, 14));
+            let msg = t("Click to write a note");
+            let mw = measure_w(msg, 12.0 * d, 500);
+            self.hits.push(Hit { id: ID_NOTES_EDIT, x, y: y + 4.0, w, h: h - 32.0 });
+            draw_text_mid(pm, (x + w / 2.0) * d - mw / 2.0, (y + (h - 28.0) / 2.0) * d, msg, 12.0 * d, 500, (165, 175, 190), None);
+        } else {
+            let row_h = 21.0;
+            let row_gap = 4.0;
+            for (i, line) in lines.iter().enumerate() {
+                let ry = y + 2.0 + i as f32 * (row_h + row_gap);
+                draw_glyph(pm, (x + 8.0) * d, (ry + row_h / 2.0) * d, '\u{E70B}', 10.0 * d, (255, 196, 86));
+                draw_text_mid(pm, (x + 22.0) * d, (ry + row_h / 2.0) * d, line, 11.5 * d, 500, (235, 240, 248), Some((w - 28.0) * d));
+            }
+        }
+
+        // Bottom Open in Notepad & Copy buttons
+        let by = y + 78.0;
+        let bh = 24.0;
+        let bw1 = 104.0;
+        self.hits.push(Hit { id: ID_NOTES_EDIT, x, y: by, w: bw1, h: bh });
+        let h1 = self.hover_id == Some(ID_NOTES_EDIT);
+        fill_rrect(pm, x * d, by * d, bw1 * d, bh * d, 12.0 * d, (255, 190, 60, if h1 { 235 } else { 195 }));
+        let s1 = t("Open in Notepad");
+        let sw1 = measure_w(s1, 11.0 * d, 600);
+        draw_text_mid(pm, (x + bw1 / 2.0) * d - sw1 / 2.0, (by + bh / 2.0) * d, s1, 11.0 * d, 600, (22, 18, 10), None);
+
+        let rx = x + bw1 + 8.0;
+        let bw2 = 68.0;
+        self.hits.push(Hit { id: ID_NOTES_COPY, x: rx, y: by, w: bw2, h: bh });
+        let h2 = self.hover_id == Some(ID_NOTES_COPY);
+        fill_rrect(pm, rx * d, by * d, bw2 * d, bh * d, 12.0 * d, (255, 255, 255, if h2 { 42 } else { 20 }));
+        let s2 = t("Copy");
+        let sw2 = measure_w(s2, 11.0 * d, 600);
+        draw_text_mid(pm, (rx + bw2 / 2.0) * d - sw2 / 2.0, (by + bh / 2.0) * d, s2, 11.0 * d, 600, (230, 236, 245), None);
+    }
+}
+
+fn fmt_time(ms: u64) -> String {
+    let total = ms / 1000;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
 }
 
