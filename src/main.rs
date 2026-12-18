@@ -567,7 +567,11 @@ impl App {
                             taskbar::hide();
                         } else {
                             taskbar::restore(false);
+        taskbar::restore_desktop_icons(false);
                         }
+                    }
+                    Key::HideDesktopIcons => {
+                        taskbar::set_desktop_icons_hidden(c.hide_desktop_icons);
                     }
                     Key::AutoHideWhenMaximized => {
                         self.update_maximized();
@@ -730,6 +734,9 @@ impl App {
                                 b.shell_restarted();
                             }
                             self.dock.shell_restarted();
+                            if self.dock.config().hide_desktop_icons {
+                                taskbar::set_desktop_icons_hidden(true);
+                            }
                             for d in &mut self.secondary { d.shell_restarted(); }
                         }
                         if let Some(b) = self.bar.as_mut() {
@@ -1078,6 +1085,7 @@ fn main() {
     if std::env::args().any(|a| a == "--restore") {
         // escape hatch if the dock was killed while the taskbar was hidden
         taskbar::restore(true);
+        taskbar::restore_desktop_icons(true);
         genie::restore_system_animation();
         return;
     }
@@ -1087,6 +1095,7 @@ fn main() {
         let bt = std::backtrace::Backtrace::force_capture();
         let _ = std::fs::write(format!("{}\\panic.log", config::dir()), format!("{info}\n{bt}"));
         taskbar::restore(true);
+        taskbar::restore_desktop_icons(true);
         genie::restore_system_animation();
     }));
     // one dock at a time; the C# build uses the same name, so the two never run together
@@ -1126,9 +1135,7 @@ fn main() {
         unsafe {
             MessageBoxW(
                 None,
-                windows::core::PCWSTR(shell::wide(i18n::t("MacDock is running at low integrity, so it cannot reserve screen space or save settings.
-
-Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDock) and start it from there.")).as_ptr()),
+                windows::core::PCWSTR(shell::wide(i18n::t("MacDock is running at low integrity, so it cannot reserve screen space or save settings.\n\nCopy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDock) and start it from there.")).as_ptr()),
                 w!("MacDock"),
                 MB_OK | MB_ICONWARNING,
             );
@@ -1138,6 +1145,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
+    }
+    if cfg.hide_desktop_icons {
+        taskbar::set_desktop_icons_hidden(true);
     }
     let watchdog = if cfg.hide_taskbar {
         taskbar::hide();
