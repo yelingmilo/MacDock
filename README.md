@@ -157,7 +157,7 @@ notification-area icons (Discord, Steam, …).
 
 ## Install
 
-**Download:** grab `macdock.exe` from the [latest release](https://github.com/GodrezJr2/MacDock/releases/latest)
+**Download:** grab `macdock.exe` from the [latest release](https://github.com/yelingmilo/MacDock/releases/latest)
 and run it. Windows 11 only, nothing else to install. Each release is built by GitHub Actions from its tag;
 what changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -170,7 +170,7 @@ what changed in each version is in [CHANGELOG.md](CHANGELOG.md).
    ```
 3. Open a new terminal, then build and run:
    ```powershell
-   git clone https://github.com/GodrezJr2/MacDock.git
+   git clone https://github.com/yelingmilo/MacDock.git
    cd MacDock
    cargo build --release
    .\target\release\macdock.exe
