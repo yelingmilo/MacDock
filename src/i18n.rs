@@ -864,6 +864,7 @@ fn zh(s: &str) -> Option<&'static str> {
         "September" => "9月",
         "October" => "10月",
         "November" => "11月",
+        "Copied to clipboard" => "已复制到剪贴板",
         _ => return None,
     })
 }

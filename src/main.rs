@@ -972,23 +972,53 @@ fn desktop_raised() -> bool {
 }
 
 fn window_maximized_on(mon: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
-    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() || shell::window_pid(fg) == std::process::id() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return false;
+    use windows::Win32::Foundation::{BOOL, LPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONULL};
+
+    struct Ctx {
+        mon: HMONITOR,
+        my_pid: u32,
+        found: bool,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if ctx.found {
+            return BOOL(0);
         }
-        if GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
-            return false;
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != ctx.mon {
+            return BOOL(1);
+        }
+        if shell::window_pid(hwnd) == ctx.my_pid {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_TOOLWINDOW.0 as isize != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+            return BOOL(1);
         }
         let mut cls = [0u16; 64];
-        let n = GetClassNameW(fg, &mut cls) as usize;
+        let n = GetClassNameW(hwnd, &mut cls) as usize;
         let cls = String::from_utf16_lossy(&cls[..n]);
-        if ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) {
-            return false;
+        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&cls.as_str()) {
+            return BOOL(1);
         }
-        MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == mon && IsZoomed(fg).as_bool()
+        ctx.found = true;
+        BOOL(0)
     }
+
+    let mut ctx = Ctx { mon, my_pid: std::process::id(), found: false };
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
 }
 
 fn foreground_fullscreen_rect() -> Option<RECT> {
