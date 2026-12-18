@@ -23,11 +23,23 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::dock::DockEv;
 
-/// What an icon does with dropped files.
+/// What an icon (or the dock plate) does with dropped files.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Zone {
     Open,
     Trash,
+    Pin,
+}
+
+/// Whether a dropped path is a shortcut or executable that can be pinned to the dock.
+pub fn is_pinnable_shortcut(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    (lower.ends_with(".lnk")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".url")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd"))
+        && std::path::Path::new(path).is_file()
 }
 
 type Zones = Vec<(i32, i32, i32, i32, Zone)>;
@@ -42,7 +54,7 @@ pub fn set_zones(hwnd: HWND, z: Zones) {
 fn effect_at(hwnd: HWND, pt: &POINTL) -> DROPEFFECT {
     let zone = ZONES.with(|c| c.borrow().get(&(hwnd.0 as isize))?.iter().find(|r| pt.x >= r.0 && pt.x < r.2 && pt.y >= r.1 && pt.y < r.3).map(|r| r.4));
     match zone {
-        Some(Zone::Open) => DROPEFFECT_COPY,
+        Some(Zone::Open) | Some(Zone::Pin) => DROPEFFECT_COPY,
         Some(Zone::Trash) => DROPEFFECT_MOVE,
         None => DROPEFFECT_NONE,
     }

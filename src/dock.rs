@@ -15,6 +15,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use crate::display::Display;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -236,6 +238,7 @@ struct Item {
     trash: bool,
     stack: bool,       // the Downloads stack
     batteries: bool,   // the wireless batteries tile (wireless.rs)
+    power: bool,       // the power button tile (Sleep / Restart / Shut Down / Lock)
     /// width in icon widths: 1 for an icon, more for a dock widget (which does not magnify)
     wide: f64,
     sep_before: bool,  // a divider goes before this item
@@ -266,7 +269,7 @@ struct Item {
 impl Item {
     fn new(key: String, name: String, icon: Option<Rc<Pixmap>>, presence: f64) -> Item {
         Item {
-            key, name, launch: None, aumid: None, profile_directory: None, exe: None, trash: false, stack: false, batteries: false, wide: 1.0, sep_before: false, icon, wins: Vec::new(),
+            key, name, launch: None, aumid: None, profile_directory: None, exe: None, trash: false, stack: false, batteries: false, power: false, wide: 1.0, sep_before: false, icon, wins: Vec::new(),
             scale: 1.0, presence, leaving: false, x: 0.0, size: 0.0, bounce_t: 0.0,
             launching: false, launch_started: Instant::now(), wins_at_launch: 0,
             attention: false, attention_bounce: false, attention_started: Instant::now(), attention_last: None,
@@ -471,6 +474,8 @@ pub struct Dock {
     snow: crate::dock_snow::Pile,
     /// the device list generation and icon px the batteries tile was last drawn for
     batt_drawn: (u64, u32),
+    /// icon px the power tile was last drawn for
+    power_icon_px: u32,
     /// The Trash and Downloads tiles as the shell worker last resolved them (see shell_tiles), and its generation.
     tiles_seen: u64,
     dl_dir: Option<String>,
@@ -517,7 +522,7 @@ impl Dock {
             hide: 0.0, maximized_covered: false, peek_until: now, last_near: now,
             pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
             last_app: unsafe { GetForegroundWindow() },
-            seen: None, toasts: Vec::new(), toast_job: None, look_pending: false, preview_hover: None, preview_leave: None, preview_timer: false, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0), tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
+            seen: None, toasts: Vec::new(), toast_job: None, look_pending: false, preview_hover: None, preview_leave: None, preview_timer: false, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0), power_icon_px: 0, tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
         }
     }
 
@@ -727,7 +732,7 @@ impl Dock {
             }
             self.update_badges();
         }
-        if old.show_recents != self.cfg.show_recents || old.downloads_stack != self.cfg.downloads_stack || old.dock_batteries != self.cfg.dock_batteries {
+        if old.show_recents != self.cfg.show_recents || old.downloads_stack != self.cfg.downloads_stack || old.dock_batteries != self.cfg.dock_batteries || old.dock_power != self.cfg.dock_power {
             self.refresh(false);
         }
         // the gap moves the window and the AppBar strip, so it is laid out again like a size change
@@ -813,6 +818,9 @@ impl Dock {
                 let (devs, gen) = crate::wireless::devices();
                 self.batt_drawn = (gen, px);
                 crate::wireless::card(px, &devs).map(Rc::new)
+            } else if it.power {
+                self.power_icon_px = px;
+                power_icon(px).map(Rc::new)
             } else {
                 it.launch.clone().and_then(|src| self.app_icon(&it.key, &src, it.exe.clone().as_deref()))
             };
@@ -1146,6 +1154,19 @@ impl Dock {
                 next.push(d);
             }
         }
+        if self.cfg.dock_power {
+            let px = self.icon_px();
+            let mut p = old.remove("power").unwrap_or_else(|| {
+                let mut p = Item::new("power".into(), "Power".into(), None, 1.0);
+                p.power = true;
+                p
+            });
+            if p.icon.is_none() || self.power_icon_px != px {
+                p.icon = power_icon(px).map(Rc::new);
+                self.power_icon_px = px;
+            }
+            next.push(p);
+        }
         // dividers: after the pinned apps (before recent / running ones) and before Downloads + Trash
         let tail = next.len();
         next.push(trash);
@@ -1155,7 +1176,7 @@ impl Dock {
         if pinned_n > 0 && pinned_n < tail {
             next[pinned_n].sep_before = true;
         }
-        let first_tail = next[..tail].iter().position(|i| i.batteries || i.stack).unwrap_or(tail);
+        let first_tail = next[..tail].iter().position(|i| i.batteries || i.stack || i.power).unwrap_or(tail);
         next[first_tail].sep_before = true;
 
         for it in &mut next {
@@ -1261,7 +1282,7 @@ impl Dock {
         let fg = unsafe { GetForegroundWindow() };
         let mut changed = false;
         for it in &mut self.items {
-            if it.trash || it.stack || it.batteries {
+            if it.trash || it.stack || it.batteries || it.power {
                 continue;
             }
             let mut n = it.wins.iter().map(|w| badges::from_title(&w.title)).max().unwrap_or(0);
@@ -1416,6 +1437,10 @@ impl Dock {
             self.batteries_menu(i);
             return None;
         }
+        if it.power {
+            self.power_menu(i);
+            return None;
+        }
         if it.launch.as_deref() == Some(APPS_ITEM) {
             return Some(Act::OpenLaunchpad);
         }
@@ -1517,7 +1542,11 @@ impl Dock {
             ToggleStack,
             ToggleBatteries,
             HideBatteries,
+            TogglePower,
+            HidePower,
             BtSettings,
+            AddShortcut,
+            ToggleDesktopIcons,
         }
         let mut entries: Vec<Entry> = Vec::new();
         let mut acts: Vec<Option<Do>> = Vec::new();
@@ -1534,7 +1563,11 @@ impl Dock {
                 add(Entry::item("Show Recent Apps").checked(self.cfg.show_recents), Some(Do::ToggleRecents));
                 add(Entry::item("Show Downloads Stack").checked(self.cfg.downloads_stack), Some(Do::ToggleStack));
                 add(Entry::item("Show Batteries").checked(self.cfg.dock_batteries), Some(Do::ToggleBatteries));
+                add(Entry::item("Show Power Button").checked(self.cfg.dock_power), Some(Do::TogglePower));
                 add(Entry::Sep, None);
+                add(Entry::item("Hide Desktop Icons").checked(self.cfg.hide_desktop_icons), Some(Do::ToggleDesktopIcons));
+                add(Entry::Sep, None);
+                add(Entry::item("Add Shortcut…"), Some(Do::AddShortcut));
                 add(Entry::item("Launchpad"), Some(Do::Launchpad));
                 add(Entry::item("Dock Settings…"), Some(Do::Settings));
                 if !self.cfg.menu_bar {
@@ -1551,12 +1584,15 @@ impl Dock {
                 } else if it.batteries {
                     add(Entry::item("Bluetooth & devices…"), Some(Do::BtSettings));
                     add(Entry::item("Remove from Dock"), Some(Do::HideBatteries));
+                } else if it.power {
+                    add(Entry::item("Remove from Dock"), Some(Do::HidePower));
                 } else if it.trash {
                     add(Entry::item("Open"), Some(Do::OpenTrash));
                     add(Entry::item("Empty Recycle Bin"), Some(Do::EmptyTrash));
                 } else if it.launch.as_deref() == Some(APPS_ITEM) {
                     add(Entry::item("Open"), Some(Do::Launch));
                     add(Entry::Sep, None);
+                    add(Entry::item("Add Shortcut…"), Some(Do::AddShortcut));
                     add(Entry::item("MacDock Settings…"), Some(Do::Settings));
                     if it.pinned() {
                         add(Entry::item("Remove from Dock"), Some(Do::Unpin));
@@ -1588,6 +1624,7 @@ impl Dock {
                         add(Entry::item("Reset Icon"), Some(Do::ResetIcon));
                     }
                     add(Entry::Sep, None);
+                    add(Entry::item("Add Shortcut…"), Some(Do::AddShortcut));
                     add(Entry::item("Dock Settings…"), Some(Do::Settings));
                     if it.running() {
                         add(Entry::Sep, None);
@@ -1673,7 +1710,28 @@ impl Dock {
                 self.items[i].leaving = true;
                 self.refresh(false);
             }
+            Do::TogglePower => {
+                self.cfg.dock_power = !self.cfg.dock_power;
+                self.persist();
+                self.refresh(false);
+            }
+            Do::HidePower => {
+                self.cfg.dock_power = false;
+                self.persist();
+                self.items[i].leaving = true;
+                self.refresh(false);
+            }
             Do::BtSettings => shell::launch("ms-settings:bluetooth"),
+            Do::AddShortcut => {
+                if let Some(path) = shell::pick_shortcut_file(self.hwnd) {
+                    self.pin(&path);
+                }
+            }
+            Do::ToggleDesktopIcons => {
+                self.cfg.hide_desktop_icons = !self.cfg.hide_desktop_icons;
+                self.persist();
+                taskbar::set_desktop_icons_hidden(self.cfg.hide_desktop_icons);
+            }
             Do::ForgetRecent => {
                 let key = self.items[i].key.clone();
                 self.cfg.recent.retain(|r| r["Key"] != key.as_str());
@@ -1790,19 +1848,35 @@ impl Dock {
         chosen
     }
 
-    /// Files dropped on an icon: open them with that app, or put them in the Recycle Bin on the Trash.
+    /// Files dropped on the dock: shortcuts (.lnk/.exe/.url) dropped on the plate or utility tiles are pinned;
+    /// files on an app icon open with that app; files on the Trash go to the Recycle Bin.
     fn drop_files(&mut self, files: &[String], x: i32, y: i32) {
         self.wake();
         let _ = y;
-        let Some(i) = self.item_at(x as f64 / self.dpi - self.win_x()) else { return };
-        let it = &mut self.items[i];
-        if it.trash {
+        let pin_shortcuts = |dock: &mut Self, list: &[String]| {
+            for f in list {
+                if crate::dropfiles::is_pinnable_shortcut(f) {
+                    dock.pin(f);
+                }
+            }
+        };
+        let Some(i) = self.item_at(x as f64 / self.dpi - self.win_x()) else {
+            pin_shortcuts(self, files);
+            return;
+        };
+        let (is_trash, is_utility) = {
+            let it = &self.items[i];
+            (it.trash, it.stack || it.batteries || it.power || it.launch.as_deref() == Some(APPS_ITEM))
+        };
+        if is_trash {
             crate::dropfiles::recycle(files);
             return;
         }
-        if it.stack || it.batteries || it.launch.as_deref() == Some(APPS_ITEM) {
+        if is_utility {
+            pin_shortcuts(self, files);
             return;
         }
+        let it = &mut self.items[i];
         let aumid = it.aumid.clone().or_else(|| {
             it.launch.as_deref().filter(|l| l.len() > 17 && l.is_char_boundary(17) && l[..17].eq_ignore_ascii_case("shell:AppsFolder\\")).map(|l| l[17..].to_string())
         });
@@ -1876,6 +1950,43 @@ impl Dock {
         self.wake();
         if chosen == Some(n - 1) {
             shell::launch("ms-settings:bluetooth");
+        }
+    }
+
+    /// The Power tile was clicked: show Sleep, Restart, Shut Down and Lock Screen above it.
+    fn power_menu(&mut self, i: usize) {
+        enum ActPower { Sleep, Restart, ShutDown, Lock }
+        let entries = [
+            Entry::item("Sleep"),
+            Entry::item("Restart…"),
+            Entry::item("Shut Down…"),
+            Entry::Sep,
+            Entry::item("Lock Screen").gesture("Win+L"),
+        ];
+        let acts = [Some(ActPower::Sleep), Some(ActPower::Restart), Some(ActPower::ShutDown), None, Some(ActPower::Lock)];
+        let it = &self.items[i];
+        let top = self.win_y() + self.win_h - self.bottom_gap() - PAD - it.size + self.slide() - 6.0;
+        let anchor = Anchor::Above(((self.win_x() + it.x + it.size * it.wide / 2.0) * self.dpi).round() as i32, (top * self.dpi).round() as i32);
+        let chosen = self.popup(&entries, anchor, self.dpi);
+        self.wake();
+        let Some(Some(act)) = chosen.and_then(|c| acts.get(c)) else { return };
+        match act {
+            ActPower::Sleep => unsafe {
+                let _ = SetSuspendState(false, false, false);
+            },
+            ActPower::Restart => {
+                if confirm_dialog(self.hwnd, crate::i18n::t("Restart now?")) {
+                    shell::run_hidden("shutdown.exe", "/r /t 0");
+                }
+            }
+            ActPower::ShutDown => {
+                if confirm_dialog(self.hwnd, crate::i18n::t("Shut down now?")) {
+                    shell::run_hidden("shutdown.exe", "/s /t 0");
+                }
+            }
+            ActPower::Lock => unsafe {
+                let _ = LockWorkStation();
+            },
         }
     }
 
@@ -2019,19 +2130,34 @@ impl Dock {
             // where dropped files can go, in screen px (magnified icons rise above the plate)
             use crate::dropfiles::Zone;
             let (d, wx, wy) = (self.dpi, self.win_x(), self.win_y() + self.slide());
-            let zones = self.items.iter()
-                .filter(|it| !it.leaving && !it.stack && (it.trash || it.launch.is_some() || it.exe.is_some() || it.aumid.is_some()))
+            let mut zones: Vec<(i32, i32, i32, i32, Zone)> = self.items.iter()
+                .filter(|it| !it.leaving)
                 .map(|it| {
                     let g = gap / 2.0;
+                    let zone = if it.trash {
+                        Zone::Trash
+                    } else if it.stack || it.batteries || it.power || it.launch.as_deref() == Some(APPS_ITEM) {
+                        Zone::Pin
+                    } else {
+                        Zone::Open
+                    };
                     (
                         ((wx + it.x - g) * d).round() as i32,
                         ((wy + plate_bottom - PAD - it.size - 8.0) * d).round() as i32,
-                        ((wx + it.x + it.size + g) * d).round() as i32,
+                        ((wx + it.x + it.size * it.wide + g) * d).round() as i32,
                         ((wy + self.win_h) * d).round() as i32,
-                        if it.trash { Zone::Trash } else { Zone::Open },
+                        zone,
                     )
                 })
                 .collect();
+            // Fallback: anywhere on the dock plate accepts dropped shortcuts (.lnk/.exe/.url) to pin them
+            zones.push((
+                ((wx + self.plate_left - 8.0) * d).round() as i32,
+                ((wy + plate_top - 8.0) * d).round() as i32,
+                ((wx + self.plate_left + self.plate_w + 8.0) * d).round() as i32,
+                ((wy + self.win_h) * d).round() as i32,
+                Zone::Pin,
+            ));
             crate::dropfiles::set_zones(self.hwnd, zones);
         }
 
@@ -2258,7 +2384,7 @@ impl Dock {
         // Cache the filtered label while the same icon is hovered.
         if let Some(i) = self.hovered {
             let item = &self.items[i];
-            let name = if item.key == "trash" || item.key == "downloads" || item.launch.as_deref() == Some(APPS_ITEM) {
+            let name = if item.key == "trash" || item.key == "downloads" || item.key == "power" || item.launch.as_deref() == Some(APPS_ITEM) {
                 crate::i18n::t(&item.name)
             } else {
                 &item.name
@@ -3007,4 +3133,88 @@ mod apps_icon_tests {
         let path = format!(r"{}\target\apps_icon.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, t.width(), t.height(), t.data()));
     }
+}
+
+fn confirm_dialog(owner: HWND, question: &str) -> bool {
+    let t = shell::wide(question);
+    unsafe {
+        MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("MacDock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST) == IDOK
+    }
+}
+
+/// Clean macOS-style rounded-square Power button icon drawn with tiny-skia.
+fn power_icon(px: u32) -> Option<Pixmap> {
+    let s = px.max(32);
+    let mut pm = Pixmap::new(s, s)?;
+    let sf = s as f32;
+    let pad = sf * 0.06;
+    let w = sf - pad * 2.0;
+    let r = w * 0.23;
+
+    // Rounded-square background tile
+    let bg = gfx::rrect(pad, pad, w, w, r)?;
+    let mut bg_paint = Paint::default();
+    bg_paint.shader = LinearGradient::new(
+        Point::from_xy(0.0, pad),
+        Point::from_xy(0.0, pad + w),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(72, 76, 86, 255)),
+            GradientStop::new(1.0, Color::from_rgba8(34, 37, 44, 255)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    )?;
+    bg_paint.anti_alias = true;
+    pm.fill_path(&bg, &bg_paint, FillRule::Winding, Transform::identity(), None);
+
+    // Subtle top rim highlight
+    let mut rim_paint = Paint::default();
+    rim_paint.set_color_rgba8(255, 255, 255, 42);
+    rim_paint.anti_alias = true;
+    let rim_stroke = Stroke { width: (sf * 0.02).max(1.0), ..Stroke::default() };
+    pm.stroke_path(&bg, &rim_paint, &rim_stroke, Transform::identity(), None);
+
+    // Power glyph: open circle arc + vertical stem
+    let cx = sf * 0.5;
+    let cy = sf * 0.52;
+    let radius = sf * 0.22;
+    let stroke_w = (sf * 0.072).max(2.0);
+    let mut glyph_paint = Paint::default();
+    glyph_paint.set_color_rgba8(245, 247, 250, 255);
+    glyph_paint.anti_alias = true;
+    let glyph_stroke = Stroke {
+        width: stroke_w,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    // Open ring from -45 deg (top-right gap) around to 225 deg (top-left gap)
+    let mut pb = PathBuilder::new();
+    let steps = 40;
+    let start = -52.0_f32.to_radians();
+    let end = 232.0_f32.to_radians();
+    for k in 0..=steps {
+        let a = start + (end - start) * (k as f32 / steps as f32);
+        let x = cx + radius * a.cos();
+        let y = cy + radius * a.sin();
+        if k == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    if let Some(arc) = pb.finish() {
+        pm.stroke_path(&arc, &glyph_paint, &glyph_stroke, Transform::identity(), None);
+    }
+
+    // Vertical stem at top center
+    let mut sb = PathBuilder::new();
+    sb.move_to(cx, cy - radius * 1.15);
+    sb.line_to(cx, cy - radius * 0.15);
+    if let Some(stem) = sb.finish() {
+        pm.stroke_path(&stem, &glyph_paint, &glyph_stroke, Transform::identity(), None);
+    }
+
+    Some(pm)
 }
