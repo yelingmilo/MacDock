@@ -26,9 +26,11 @@ pub enum Key {
     WindowFan,
     Downloads,
     Batteries,
+    Power,
     Tiles,
     Badges,
     HideTaskbar,
+    HideDesktopIcons,
     MenuBar,
     Widgets,
     Switcher,
@@ -215,9 +217,11 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::WindowFan => Some(&mut c.window_fan),
         Key::Downloads => Some(&mut c.downloads_stack),
         Key::Batteries => Some(&mut c.dock_batteries),
+        Key::Power => Some(&mut c.dock_power),
         Key::Tiles => Some(&mut c.icon_tiles),
         Key::Badges => Some(&mut c.badges),
         Key::HideTaskbar => Some(&mut c.hide_taskbar),
+        Key::HideDesktopIcons => Some(&mut c.hide_desktop_icons),
         Key::MenuBar => Some(&mut c.menu_bar),
         Key::Widgets => Some(&mut c.desktop_widgets),
         Key::Switcher => Some(&mut c.app_switcher),
@@ -361,6 +365,7 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
                 Row::Switch(Key::WindowFan, "Fan out windows on hover"),
                 Row::Switch(Key::Downloads, "Show Downloads stack"),
                 Row::Switch(Key::Batteries, "Wireless device batteries"),
+                Row::Switch(Key::Power, "Show power button"),
                 Row::Switch(Key::Badges, "Notification badges"),
             ]));
         }
@@ -401,7 +406,7 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
             v.push(("", vec![Row::Switch(Key::HideTaskbar, "Hide the Windows taskbar")]));
         }
         3 => {
-            v.push(("", vec![Row::Switch(Key::Widgets, "Desktop widgets")]));
+            v.push(("", vec![Row::Switch(Key::Widgets, "Desktop widgets"), Row::Switch(Key::HideDesktopIcons, "Hide desktop icons")]));
             let mut tab = vec![Row::Switch(Key::Switcher, "Mac-style Alt+Tab")];
             if c.app_switcher {
                 tab.push(Row::Switch(Key::ThisScreen, "Alt+Tab: windows on this screen only"));
@@ -781,9 +786,11 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::WindowFan => b(c.window_fan),
         Key::Downloads => b(c.downloads_stack),
         Key::Batteries => b(c.dock_batteries),
+        Key::Power => b(c.dock_power),
         Key::Tiles => b(c.icon_tiles),
         Key::Badges => b(c.badges),
         Key::HideTaskbar => b(c.hide_taskbar),
+        Key::HideDesktopIcons => b(c.hide_desktop_icons),
         Key::MenuBar => b(c.menu_bar),
         Key::Widgets => b(c.desktop_widgets),
         Key::Switcher => b(c.app_switcher),
@@ -818,15 +825,15 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 50] = [
-    Key::IconSize, Key::Magnify, Key::AutoHide, Key::AutoHideWhenMaximized, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
+const ALL: [Key; 52] = [
+    Key::IconSize, Key::Magnify, Key::AutoHide, Key::AutoHideWhenMaximized, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Power, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::WinSpotlight, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::MenuBarSolid,
     Key::WallpaperEnabled, Key::WallpaperShuffle, Key::WallpaperForceOverride, Key::WallpaperInterval,
     Key::LaunchpadHideTools, Key::DynamicIsland, Key::IslandStyle,
-    Key::MenuBarAutoHide, Key::LaunchTransition, Key::MiddleClickScreenshot,
+    Key::MenuBarAutoHide, Key::LaunchTransition, Key::MiddleClickScreenshot, Key::HideDesktopIcons,
 ];
 
 fn id_of(k: Key) -> u32 {
