@@ -8,7 +8,7 @@
 set -euo pipefail
 
 tag="${1:?usage: mirror-release.sh <tag>}"
-gh_repo="GodrezJr2/MacDock"
+gh_repo="yelingmilo/MacDock"
 gitea="${GITEA_URL:-http://127.0.0.1:3030}"
 gitea_repo="${GITEA_REPO:-jay/MacDock}"
 token="${GITEA_TOKEN:-$(cat ~/.gitea_token)}"

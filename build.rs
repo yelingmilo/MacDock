@@ -91,7 +91,7 @@ fn version_info(version: &str) -> Vec<u8> {
             string("OriginalFilename", "macdock.exe"),
             string("ProductName", PRODUCT),
             string("ProductVersion", version),
-            string("Comments", "https://github.com/GodrezJr2/MacDock"),
+            string("Comments", "https://github.com/yelingmilo/MacDock"),
         ],
     );
     let strings = node("StringFileInfo", &[], 0, true, &[table]);
