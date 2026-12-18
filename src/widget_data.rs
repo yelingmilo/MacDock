@@ -51,6 +51,12 @@ pub struct Media {
     pub artist: String,
     pub playing: bool,
     pub art: Option<Arc<Pixmap>>,
+    pub source_id: String,
+    pub source_name: String,
+    pub session_count: usize,
+    pub pos_ms: u64,
+    pub dur_ms: u64,
+    pub updated_at: std::time::Instant,
 }
 
 static MEDIA: Mutex<Option<Media>> = Mutex::new(None);
@@ -63,6 +69,13 @@ fn read_media(prev: Option<&Media>) -> Option<Media> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback;
     use windows::Storage::Streams::DataReader;
     let s = crate::fly_cc::session()?;
+    let session_count = crate::fly_cc::sessions().len().max(1);
+    let source_id = s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default();
+    let source_name = if source_id.is_empty() {
+        String::new()
+    } else {
+        crate::shell::friendly_name(None, Some(&source_id), &source_id)
+    };
     let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = p.Title().ok()?.to_string();
     if title.is_empty() {
@@ -70,12 +83,11 @@ fn read_media(prev: Option<&Media>) -> Option<Media> {
     }
     let mut artist = p.Artist().map(|a| a.to_string()).unwrap_or_default();
     if artist.is_empty() {
-        let id = s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default();
-        artist = crate::shell::friendly_name(None, Some(&id), &id);
+        artist = source_name.clone();
     }
     let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Playback::Playing);
-    // the art is decoded once per song
-    let art = match prev.filter(|m| m.title == title && m.artist == artist) {
+    // the art is decoded once per song and source
+    let art = match prev.filter(|m| m.title == title && m.artist == artist && m.source_id == source_id) {
         Some(m) => m.art.clone(),
         None => (|| -> Option<Arc<Pixmap>> {
             let stream = p.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
@@ -90,13 +102,48 @@ fn read_media(prev: Option<&Media>) -> Option<Media> {
             crate::gfx::image_bytes(&buf, 256).map(Arc::new)
         })(),
     };
-    Some(Media { title, artist, playing, art })
+    let (pos_ms, dur_ms) = match s.GetTimelineProperties() {
+        Ok(tl) => {
+            let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+            let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
+            if end > start {
+                let dur = (end - start) as u64 / 10_000;
+                let cur = pos.clamp(start, end) - start;
+                (cur as u64 / 10_000, dur)
+            } else {
+                (0, 0)
+            }
+        }
+        Err(_) => (0, 0),
+    };
+    Some(Media {
+        title,
+        artist,
+        playing,
+        art,
+        source_id,
+        source_name,
+        session_count,
+        pos_ms,
+        dur_ms,
+        updated_at: std::time::Instant::now(),
+    })
 }
 
 fn same(a: &Option<Media>, b: &Option<Media>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.title == b.title && a.artist == b.artist && a.playing == b.playing && a.art.is_some() == b.art.is_some(),
+        (Some(a), Some(b)) => {
+            a.title == b.title
+                && a.artist == b.artist
+                && a.playing == b.playing
+                && a.source_id == b.source_id
+                && a.session_count == b.session_count
+                && a.dur_ms == b.dur_ms
+                && a.art.is_some() == b.art.is_some()
+                && (a.pos_ms as i64 - b.pos_ms as i64).abs() < 2500
+        }
         _ => false,
     }
 }
@@ -135,6 +182,37 @@ pub fn media(want: bool) -> (Option<Media>, u64) {
 }
 
 /// 0 previous, 1 play / pause, 2 next.
+/// Seek the active SMTC playback session to `ratio` in `[0.0, 1.0]`.
+pub fn media_seek(ratio: f32) {
+    let ratio = ratio.clamp(0.0, 1.0) as f64;
+    std::thread::spawn(move || {
+        com();
+        if let Some(s) = crate::fly_cc::session() {
+            if let Ok(tl) = s.GetTimelineProperties() {
+                let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+                let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+                if end > start {
+                    let target = start + ((end - start) as f64 * ratio).round() as i64;
+                    if let Ok(op) = s.TryChangePlaybackPositionAsync(target) {
+                        let _ = op.get();
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        MEDIA_KICK.store(true, Ordering::Relaxed);
+    });
+}
+
+/// Switch to the next/previous active SMTC playback source and refresh immediately.
+pub fn media_cycle_source(dir: i32) {
+    std::thread::spawn(move || {
+        com();
+        let _ = crate::fly_cc::cycle_session(dir);
+        MEDIA_KICK.store(true, Ordering::Relaxed);
+    });
+}
+
 pub fn media_cmd(which: u8) {
     std::thread::spawn(move || {
         com();

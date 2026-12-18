@@ -54,12 +54,91 @@ static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
 static LAST_SAVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_WIFI: Mutex<String> = Mutex::new(String::new());
 
-pub(crate) fn session() -> Option<Session> {
+static PREFERRED_SESSION: Mutex<Option<String>> = Mutex::new(None);
+
+fn session_id(s: &Session) -> String {
+    s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default()
+}
+
+fn session_playing(s: &Session) -> bool {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback;
+    s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Playback::Playing)
+}
+
+/// All live SMTC media sessions (browsers, music players, etc.).
+pub(crate) fn sessions() -> Vec<Session> {
     let mut m = MANAGER.lock().unwrap();
     if m.is_none() {
         *m = Manager::RequestAsync().and_then(|o| o.get()).ok();
     }
-    m.as_ref()?.GetCurrentSession().ok()
+    let Some(mgr) = m.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(list) = mgr.GetSessions() else {
+        return mgr.GetCurrentSession().ok().into_iter().collect();
+    };
+    let count = list.Size().unwrap_or(0);
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let Ok(s) = list.GetAt(i) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Smart SMTC session picker to prevent paused/stale browser tabs from hijacking controls:
+/// 1) User-selected source (if still alive and either Playing or no other source is Playing)
+/// 2) Windows' current session if it is Playing
+/// 3) Any other session that is Playing
+/// 4) Windows' current session, or first available session.
+pub(crate) fn session() -> Option<Session> {
+    let all = sessions();
+    if all.is_empty() {
+        return None;
+    }
+    let cur_id = {
+        let m = MANAGER.lock().unwrap();
+        m.as_ref().and_then(|mgr| mgr.GetCurrentSession().ok()).map(|s| session_id(&s))
+    };
+    let pref = PREFERRED_SESSION.lock().unwrap().clone();
+    if let Some(ref pid) = pref {
+        if let Some(ps) = all.iter().find(|s| &session_id(s) == pid) {
+            let any_other_playing = all.iter().any(|s| &session_id(s) != pid && session_playing(s));
+            if session_playing(ps) || !any_other_playing {
+                return Some(ps.clone());
+            }
+        }
+    }
+    // Prefer a currently playing session, breaking ties with Windows' current session.
+    if let Some(ref cid) = cur_id {
+        if let Some(cs) = all.iter().find(|s| &session_id(s) == cid && session_playing(s)) {
+            return Some(cs.clone());
+        }
+    }
+    if let Some(playing) = all.iter().find(|s| session_playing(s)) {
+        return Some(playing.clone());
+    }
+    if let Some(ref cid) = cur_id {
+        if let Some(cs) = all.iter().find(|s| &session_id(s) == cid) {
+            return Some(cs.clone());
+        }
+    }
+    all.into_iter().next()
+}
+
+/// Cycle the preferred media source across all active SMTC sessions.
+pub(crate) fn cycle_session(dir: i32) -> Option<String> {
+    let all = sessions();
+    if all.is_empty() {
+        return None;
+    }
+    let cur_id = session().map(|s| session_id(&s)).unwrap_or_default();
+    let idx = all.iter().position(|s| session_id(s) == cur_id).unwrap_or(0) as i32;
+    let next_idx = (idx + dir).rem_euclid(all.len() as i32) as usize;
+    let next_id = session_id(&all[next_idx]);
+    *PREFERRED_SESSION.lock().unwrap() = Some(next_id.clone());
+    Some(next_id)
 }
 
 struct Media {
