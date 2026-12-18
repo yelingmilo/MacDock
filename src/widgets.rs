@@ -95,6 +95,8 @@ pub fn pause(on: bool) {
         unsafe {
             if on {
                 let _ = KillTimer(w.hwnd, TIMER_TICK);
+                w.surface = None;
+                crate::gfx::trim_working_set();
             } else {
                 SetTimer(w.hwnd, TIMER_TICK, TICK_MS, None);
             }
@@ -612,6 +614,9 @@ impl Widgets {
             sf.bytes().copy_from_slice(pm.data());
             sf.present(self.hwnd, self.pos.0, self.pos.1);
         }
+        // DWM retains the layered window bitmap; release the multi-MB DIBSection between minute updates
+        self.surface = None;
+        crate::gfx::trim_working_set();
         unsafe {
             let after = if RAISED.with(|r| r.get()) { HWND_TOPMOST } else { HWND_BOTTOM };
             let _ = SetWindowPos(self.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

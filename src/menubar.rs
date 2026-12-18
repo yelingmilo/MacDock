@@ -712,6 +712,7 @@ impl MenuBar {
                 if self.auto_hide_opt {
                     let _ = KillTimer(self.hwnd, TIMER_AUTO_HIDE);
                 }
+                self.surface = None;
                 crate::gfx::trim_working_set();
             } else {
                 if self.primary {
@@ -759,6 +760,10 @@ impl MenuBar {
                 };
                 // ApplicationFrameHost hosts many UWP apps under one pid: don't cache those
                 if !is("applicationframehost.exe") {
+                    if self.names.len() >= 64 {
+                        self.names.clear();
+                        self.names.shrink_to_fit();
+                    }
                     self.names.insert(pid, name.clone());
                 }
                 name
@@ -958,6 +963,8 @@ impl MenuBar {
                 if want_hide {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                     hide_tip();
+                    self.surface = None;
+                    crate::gfx::trim_working_set();
                 } else {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     self.dirty = true;
@@ -1593,17 +1600,20 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
             self.surface = Surface::new(w, h);
         }
+        let Some(mut sf) = self.surface.take() else { return };
         let dpi = self.dpi as f32;
         // the content colour: white over the wallpaper, or the opposite of the solid colour once it is mostly solid
         let text_dark = if self.solid_mix >= 0.5 { !self.solid_dark } else { self.dark_text };
-        let mut pm = Pixmap::new(w, h).unwrap();
-        // macOS 26: no bar at all, the content sits on the wallpaper. The bar's own pixels stay at alpha 1 so
-        // the whole strip still takes clicks; hover / open highlights go on that layer, under the content.
-        pm.fill(Color::from_rgba8(0, 0, 0, 1));
-        if self.solid_mix > 0.0 {
-            // a maximized window under the bar: a solid bar fades in over it, dark or light by the system theme
-            let v = if self.solid_dark { 30 } else { 246 };
-            pm.fill(Color::from_rgba8(v, v, v, (self.solid_mix * 255.0).round().max(1.0) as u8));
+        {
+            let mut pm = sf.pixmap();
+            // macOS 26: no bar at all, the content sits on the wallpaper. The bar's own pixels stay at alpha 1 so
+            // the whole strip still takes clicks; hover / open highlights go on that layer, under the content.
+            pm.fill(Color::from_rgba8(0, 0, 0, 1));
+            if self.solid_mix > 0.0 {
+                // a maximized window under the bar: a solid bar fades in over it, dark or light by the system theme
+                let v = if self.solid_dark { 30 } else { 246 };
+                pm.fill(Color::from_rgba8(v, v, v, (self.solid_mix * 255.0).round().max(1.0) as u8));
+            }
         }
         let mut content = Pixmap::new(w, h).unwrap();
         for (i, s) in self.slots.iter().enumerate() {
@@ -1617,7 +1627,7 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                         paint.set_color_rgba8(255, 255, 255, lit);
                     }
                     paint.anti_alias = true;
-                    pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+                    sf.pixmap().fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
                 }
             }
             let cx = (s.x + PAD_X) as f32 * dpi; // content left
@@ -1687,15 +1697,11 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                 *px = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, (px.alpha() as u16 * 110 / 255) as u8).unwrap();
             }
             gfx::blur(&mut shadow, 2.0 * dpi);
-            pm.draw_pixmap(0, (0.5 * dpi).round() as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            sf.pixmap().draw_pixmap(0, (0.5 * dpi).round() as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
-        pm.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        if let Some(sf) = self.surface.as_mut() {
-            // replace, not blend: the surface still holds the last frame
-            let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
-            sf.pixmap().draw_pixmap(0, 0, pm.as_ref(), &copy, Transform::identity(), None);
-            sf.present(self.hwnd, self.display.rect.left, self.display.rect.top);
-        }
+        sf.pixmap().draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        sf.present(self.hwnd, self.display.rect.left, self.display.rect.top);
+        self.surface = Some(sf);
     }
 
     /// Look at the wallpaper's top strip: bright means black content, as macOS does.

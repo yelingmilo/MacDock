@@ -590,6 +590,12 @@ impl Switcher {
         self.shown_at = None;
         self.slide = None;
         self.apps.clear();
+        self.apps.shrink_to_fit();
+        if self.icons.len() > 16 {
+            self.icons.clear();
+            self.icons.shrink_to_fit();
+        }
+        crate::gfx::trim_working_set();
     }
 
     fn start(&mut self, back: bool) {

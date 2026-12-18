@@ -25,8 +25,8 @@ use crate::{push, shell, Ev};
 // Rows of the strip mesh. The GPU draws each strip as two affine triangles, so few rows show as kinks in the
 // curved sides and a diagonal shear in the content; 128 keeps both under a pixel and still costs nothing.
 pub(crate) const ROWS: usize = 128;
-const MAX_SNAPS: usize = 4; // windows still on screen
-const MAX_MINIMIZED: usize = 3; // in memory (and SNAP_BYTES_MINIMIZED); older ones are read back from disk
+const MAX_SNAPS: usize = 3; // windows still on screen
+const MAX_MINIMIZED: usize = 2; // in memory (and SNAP_BYTES_MINIMIZED); older ones are read back from disk
 const TIMER_CAPTURE: usize = 1;
 const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
@@ -394,8 +394,8 @@ struct Snap {
 const SNAP_W: i32 = 2560;
 /// Memory for snapshots of minimized windows (newest first; older ones come back from disk) and for windows
 /// still on screen; the newest of each kind is always kept. About what 14 shrunk snapshots used to take.
-const SNAP_BYTES_MINIMIZED: usize = 6 << 20;
-const SNAP_BYTES_ON_SCREEN: usize = 8 << 20;
+const SNAP_BYTES_MINIMIZED: usize = 4 << 20;
+const SNAP_BYTES_ON_SCREEN: usize = 5 << 20;
 /// Snapshots of windows still on screen other than the newest are halved down to under 2x this width
 /// (2560 -> 1280, 1920 -> 960): a quarter of the memory, so several fit the budget. They are the fallback when
 /// a window can't be read at minimize time (Chrome stops drawing a window that is covered, and PrintWindow

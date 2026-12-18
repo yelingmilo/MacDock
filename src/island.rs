@@ -309,6 +309,7 @@ pub struct Island {
     offset_x: f32,
     offset_y: f32,
     drag: Option<DragState>,
+    poll_ms: u32,
 }
 
 struct DragState {
@@ -468,6 +469,7 @@ impl Island {
             offset_x: 0.0,
             offset_y: 0.0,
             drag: None,
+            poll_ms: 0,
         };
         s.poll_power(false);
         s
@@ -479,11 +481,12 @@ impl Island {
         let (tw, th) = self.target_size();
         self.w_spring.snap(tw);
         self.h_spring.snap(th);
+        self.sync_poll_timer();
         unsafe {
-            SetTimer(self.hwnd, TIMER_POLL, 350, None);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
         self.draw();
+        self.sync_poll_timer();
     }
 
     pub fn shutdown(&mut self) {
@@ -525,10 +528,38 @@ impl Island {
             self.shadow_cache = None;
             self.media = None;
             self.media_gen = 0;
+            self.sync_poll_timer();
             unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+            crate::gfx::trim_working_set();
         } else {
+            self.sync_poll_timer();
             unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
             self.draw();
+        }
+    }
+
+    fn sync_poll_timer(&mut self) {
+        let want = if self.hidden {
+            0
+        } else if self.expanded
+            || self.hud.is_some()
+            || self.pomo.running
+            || self.media.as_ref().is_some_and(|m| m.playing)
+        {
+            350
+        } else {
+            1500
+        };
+        if want == self.poll_ms {
+            return;
+        }
+        self.poll_ms = want;
+        unsafe {
+            if want == 0 {
+                let _ = KillTimer(self.hwnd, TIMER_POLL);
+            } else {
+                SetTimer(self.hwnd, TIMER_POLL, want, None);
+            }
         }
     }
 
@@ -698,6 +729,7 @@ impl Island {
             IslandEv::Timer(TIMER_POLL) => {
                 if !self.hidden {
                     self.poll_data();
+                    self.sync_poll_timer();
                 }
             }
             IslandEv::Timer(_) => {}

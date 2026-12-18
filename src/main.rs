@@ -567,7 +567,6 @@ impl App {
                             taskbar::hide();
                         } else {
                             taskbar::restore(false);
-        taskbar::restore_desktop_icons(false);
                         }
                     }
                     Key::HideDesktopIcons => {
@@ -1323,6 +1322,7 @@ fn main() {
         app.dock.shutdown();
         dropfiles::unregister(hwnd);
         taskbar::restore(false);
+        taskbar::restore_desktop_icons(false);
         if let Some(w) = &watchdog {
             w.mark_clean_exit();
         }

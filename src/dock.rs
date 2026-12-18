@@ -1208,6 +1208,12 @@ impl Dock {
             self.fit_window();
             self.wake();
         }
+        // Evict stale icon pixmaps for apps no longer on the dock to keep memory bounded
+        if self.icons.len() > self.items.len() + 8 {
+            let live: std::collections::HashSet<&str> = self.items.iter().map(|i| i.key.as_str()).collect();
+            self.icons.retain(|k, _| live.contains(k.as_str()));
+            self.icons.shrink_to_fit();
+        }
         self.update_badges();
         if self.items.iter().any(|i| i.launching) {
             self.wake();
@@ -2239,6 +2245,17 @@ impl Dock {
         let hide_target = if hiding && now >= self.peek_until && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
         if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
             self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
+            self.over = None;
+            if self.hide >= 1.0 {
+                // Fully slid off-screen (auto-hide): drop heavy offscreen buffers until next wake
+                self.surface = None;
+                self.behind = None;
+                self.glass_layer = None;
+                self.wall_strip = None;
+                self.frost = None;
+                self.glass = None;
+                gfx::trim_working_set();
+            }
         }
     }
 
