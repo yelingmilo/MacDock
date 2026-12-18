@@ -19,6 +19,7 @@ pub struct Config {
     /// Gap between the dock and the bottom of the screen, in DIPs (0: the plate touches the edge).
     pub dock_gap: f64,
     pub hide_taskbar: bool,
+    pub hide_desktop_icons: bool,
     pub menu_bar: bool,
     pub genie: bool,
     /// Put every app icon on a macOS-style squircle tile.
@@ -64,6 +65,8 @@ pub struct Config {
     pub downloads_stack: bool,
     /// A Batteries tile before Downloads: the charge of wireless mice, keyboards and headsets (wireless.rs).
     pub dock_batteries: bool,
+    /// A Power button tile before the Trash: click for Sleep, Restart, Shut Down and Lock Screen.
+    pub dock_power: bool,
     /// The battery percentage next to the battery icon (off like macOS; still shown at 20% or less).
     pub battery_percent: bool,
     /// Show a dock on secondary monitors, in addition to the primary monitor.
@@ -248,6 +251,7 @@ impl Default for Config {
             magnify: 1.75,
             dock_gap: 6.0,
             hide_taskbar: true,
+            hide_desktop_icons: false,
             menu_bar: true,
             genie: true,
             icon_tiles: true,
@@ -271,6 +275,7 @@ impl Default for Config {
             snow: true,
             downloads_stack: false,
             dock_batteries: true,
+            dock_power: true,
             desktop_widgets: true,
             app_switcher: true,
             switcher_this_screen: false, // opt in: existing multi-monitor setups keep the all-screens list
@@ -336,6 +341,7 @@ impl Config {
             }
         };
         b("HideTaskbar", &mut c.hide_taskbar);
+        b("HideDesktopIcons", &mut c.hide_desktop_icons);
         b("MenuBar", &mut c.menu_bar);
         b("Genie", &mut c.genie);
         b("IconTiles", &mut c.icon_tiles);
@@ -355,6 +361,7 @@ impl Config {
         b("Snow", &mut c.snow);
         b("DownloadsStack", &mut c.downloads_stack);
         b("DockBatteries", &mut c.dock_batteries);
+        b("DockPower", &mut c.dock_power);
         b("BatteryPercent", &mut c.battery_percent);
         b("SecondaryDocks", &mut c.secondary_docks);
         b("DesktopWidgets", &mut c.desktop_widgets);
@@ -488,6 +495,7 @@ impl Config {
             "Snow": self.snow,
             "DownloadsStack": self.downloads_stack,
             "DockBatteries": self.dock_batteries,
+            "DockPower": self.dock_power,
             "BatteryPercent": self.battery_percent,
             "SecondaryDocks": self.secondary_docks,
             "DesktopWidgets": self.desktop_widgets,
@@ -528,6 +536,7 @@ impl Config {
         m.insert("MenuBarAutoHide".into(), json!(self.menu_bar_auto_hide));
         m.insert("LaunchTransition".into(), json!(self.launch_transition));
         m.insert("MiddleClickScreenshot".into(), json!(self.middle_click_screenshot));
+        m.insert("HideDesktopIcons".into(), json!(self.hide_desktop_icons));
         Value::Object(m)
     }
 

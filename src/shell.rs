@@ -693,6 +693,32 @@ pub fn window_pid(h: HWND) -> u32 {
     pid
 }
 
+/// "Add Shortcut…": an Open dialog for an exe, shortcut (.lnk/.url), script, or any file to pin to the dock.
+pub fn pick_shortcut_file(owner: HWND) -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let apps = wide(crate::i18n::t("Shortcuts and apps"));
+        let all = wide(crate::i18n::t("All files"));
+        let title = wide(crate::i18n::t("Add Shortcut to Dock"));
+        let types = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(apps.as_ptr()), pszSpec: w!("*.exe;*.lnk;*.url;*.bat;*.cmd;*.msc;*.msi;*.py;*.ps1") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
+        ];
+        d.SetFileTypes(&types).ok()?;
+        d.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+        d.Show(owner).ok()?;
+        let item = d.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s
+    }
+}
+
 /// "Change Icon…": an Open dialog for an image (PNG, ICO, JPG) or an exe / dll / shortcut to take the icon from.
 pub fn pick_icon_file(owner: HWND) -> Option<String> {
     use windows::core::w;

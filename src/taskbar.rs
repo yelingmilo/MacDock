@@ -201,3 +201,65 @@ pub fn restore_exact(orig_state: isize) {
     }
     HIDDEN.set(false);
 }
+
+// ------------------------------------------------------------------ desktop icons
+
+thread_local! {
+    static ICONS_HIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn desktop_listview() -> Option<HWND> {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    unsafe fn shell_view_in(parent: HWND) -> Option<HWND> {
+        let sv = FindWindowExW(parent, HWND::default(), w!("SHELLDLL_DefView"), None).ok()?;
+        if sv.0.is_null() {
+            return None;
+        }
+        let lv = FindWindowExW(sv, HWND::default(), w!("SysListView32"), w!("FolderView")).ok().unwrap_or_default();
+        if !lv.0.is_null() { Some(lv) } else { Some(sv) }
+    }
+
+    unsafe {
+        if let Ok(progman) = FindWindowExW(HWND::default(), HWND::default(), w!("Progman"), None) {
+            if !progman.0.is_null() {
+                if let Some(h) = shell_view_in(progman) {
+                    return Some(h);
+                }
+            }
+        }
+        struct Ctx { found: Option<HWND> }
+        unsafe extern "system" fn visit(hwnd: HWND, lp: LPARAM) -> BOOL {
+            let ctx = &mut *(lp.0 as *mut Ctx);
+            if let Some(h) = shell_view_in(hwnd) {
+                ctx.found = Some(h);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut ctx = Ctx { found: None };
+        let _ = EnumWindows(Some(visit), LPARAM(&mut ctx as *mut Ctx as isize));
+        ctx.found
+    }
+}
+
+pub fn set_desktop_icons_hidden(hide: bool) {
+    let Some(lv) = desktop_listview() else { return };
+    unsafe {
+        let _ = ShowWindowAsync(lv, if hide { SW_HIDE } else { SW_SHOW });
+    }
+    ICONS_HIDDEN.set(hide);
+}
+
+pub fn restore_desktop_icons(force: bool) {
+    if !ICONS_HIDDEN.get() && !force {
+        return;
+    }
+    if let Some(lv) = desktop_listview() {
+        unsafe {
+            let _ = ShowWindow(lv, SW_SHOW);
+        }
+    }
+    ICONS_HIDDEN.set(false);
+}
