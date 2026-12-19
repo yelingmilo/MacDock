@@ -2397,6 +2397,9 @@ impl Dock {
         if self.surface.as_ref().map(|s| (s.w, s.h)) != Some((pw, ph)) {
             self.surface = Surface::new(pw.max(1), ph.max(1));
             self.drawn.clear();
+            if self.frost.is_none() || self.glass.is_none() {
+                self.load_frost();
+            }
         }
         // Cache the filtered label while the same icon is hovered.
         if let Some(i) = self.hovered {

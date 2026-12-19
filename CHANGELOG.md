@@ -6,6 +6,24 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-19
+
+### Added
+- Power button tile in the Dock with a quick menu for Sleep, Restart, Shut Down, and Lock Screen.
+- Drag-and-drop shortcut pinning (`.lnk`, `.exe`, `.url`, `.bat`, `.cmd`) onto the Dock, plus `Add Shortcut…` directly in every icon's right-click menu.
+- Hide Desktop Icons toggle in the Dock menu and Settings → Desktop.
+
+### Changed
+- Show battery percentage in the menu bar by default.
+- Aggressive memory & CPU optimizations: evict heavy offscreen buffers when hidden/idle, zero-copy menu bar rendering, adaptive Dynamic Island polling (`350 ms` active / `1500 ms` idle / paused when hidden), bounded icon/PID caches, and tighter genie snapshot budgets.
+
+### Fixed
+- Hover preview and window fan close (`×`) buttons now reliably close UWP, Store, and standard desktop windows using `WM_SYSCOMMAND(SC_CLOSE)` with `WM_CLOSE` fallback and a larger click hit area.
+- Running a newer `macdock.exe` from a different folder now automatically updates the `Open MacDock at Login` startup registry path instead of continuing to launch the old copy.
+- Toggling menu bar options (Battery Percentage, AI Usage, Tray Icons) from a secondary monitor's menu bar now syncs across all monitors.
+- Reload Dock glass/frost textures automatically when returning from fullscreen or auto-hide buffer eviction.
+- Restore hidden desktop icons reliably on normal exit.
+
 ## [0.8.1] - 2026-12-18
 
 ### Added

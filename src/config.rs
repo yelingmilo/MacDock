@@ -280,7 +280,7 @@ impl Default for Config {
             app_switcher: true,
             switcher_this_screen: false, // opt in: existing multi-monitor setups keep the all-screens list
             switcher_per_window: false, // opt in: the one-icon-per-app list stays the default
-            battery_percent: false,
+            battery_percent: true,
             secondary_docks: true,
             genie_ms: 560.0,
             magnify_speed: 1.0,

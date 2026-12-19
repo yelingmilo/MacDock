@@ -808,13 +808,17 @@ impl App {
                     }
                     Some(menubar::BarAct::Fullscreen) => self.update_fullscreen(),
                     Some(menubar::BarAct::Option(o, on)) => {
-                        let c = self.dock.update_config(|c| match o {
-                            menubar::BarOpt::BatteryPercent => c.battery_percent = on,
-                            menubar::BarOpt::AiUsage => c.ai_usage = on,
-                            menubar::BarOpt::TrayIcons => c.tray_icons = on,
-                        });
+                        let (lim, oauth) = {
+                            let c = self.dock.update_config(|c| match o {
+                                menubar::BarOpt::BatteryPercent => c.battery_percent = on,
+                                menubar::BarOpt::AiUsage => c.ai_usage = on,
+                                menubar::BarOpt::TrayIcons => c.tray_icons = on,
+                            });
+                            (c.claude_limit_5h, c.claude_usage_oauth)
+                        };
+                        self.for_each_bar(|b| b.set_option(o, on));
                         if o == menubar::BarOpt::AiUsage && on {
-                            ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
+                            ai_usage::start(lim, oauth, || {});
                         }
                     }
                     Some(menubar::BarAct::Flyout(kind, _, r)) => self.toggle_flyout(kind, ox + r, oy + bottom, dpi, h),
@@ -1134,7 +1138,9 @@ fn main() {
         unsafe {
             MessageBoxW(
                 None,
-                windows::core::PCWSTR(shell::wide(i18n::t("MacDock is running at low integrity, so it cannot reserve screen space or save settings.\n\nCopy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDock) and start it from there.")).as_ptr()),
+                windows::core::PCWSTR(shell::wide(i18n::t("MacDock is running at low integrity, so it cannot reserve screen space or save settings.
+
+Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDock) and start it from there.")).as_ptr()),
                 w!("MacDock"),
                 MB_OK | MB_ICONWARNING,
             );

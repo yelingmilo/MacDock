@@ -376,12 +376,17 @@ fn toggle_login() {
     }
 }
 
-/// At start: when "Open MacDock at Login" is on but its Run value points at an exe that is no longer there
-/// (macdock.exe moved, or unzipped again somewhere else), point it at this one, so the next login starts it (#25).
+/// At start: when "Open MacDock at Login" is enabled, keep its Run value pointed at the currently
+/// running exe (so running a newer build from a different folder automatically updates autostart).
 pub fn heal_login() {
+    if !at_login() {
+        return;
+    }
     let Some(cmd) = run_value() else { return };
-    let path = cmd.trim().trim_matches('"');
-    if path.is_empty() || std::path::Path::new(path).is_file() {
+    let reg_path = cmd.trim().trim_matches('"');
+    let Ok(cur) = std::env::current_exe() else { return };
+    let cur_str = cur.to_string_lossy();
+    if !reg_path.is_empty() && reg_path.eq_ignore_ascii_case(&cur_str) {
         return;
     }
     unsafe {
