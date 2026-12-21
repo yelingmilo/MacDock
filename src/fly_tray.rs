@@ -19,24 +19,61 @@ const NIN_SELECT: u32 = 0x400;
 const NIN_POPUPOPEN: u32 = 0x406;
 const NIN_POPUPCLOSE: u32 = 0x407;
 
+const POPUP_GRACE_MS: u128 = 2000;
+
+fn cursor_on_same_process(icon_hwnd: u32) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let under = WindowFromPoint(pt);
+        if under.0.is_null() {
+            return false;
+        }
+        let mut icon_pid = 0u32;
+        let mut under_pid = 0u32;
+        GetWindowThreadProcessId(HWND(icon_hwnd as usize as *mut _), Some(&mut icon_pid));
+        GetWindowThreadProcessId(under, Some(&mut under_pid));
+        icon_pid != 0 && icon_pid == under_pid
+    }
+}
+
 pub struct TrayFly {
     opened: Instant,
     hosted: bool,
     /// (hwnd, uid) per drawn cell, so a click finds its icon even if the list changed since
     shown: Vec<(u32, u32)>,
     hot: Option<u32>,
+    /// Recently left icon whose hover popup (e.g. WeChat unread-message card) is given a grace window
+    /// so the user can move the pointer onto the popup and click it without NIN_POPUPCLOSE killing it.
+    pending_close: Option<((u32, u32), Instant)>,
 }
 
 impl TrayFly {
     pub fn new() -> TrayFly {
-        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None }
+        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None, pending_close: None }
+    }
+
+    fn with_icon_key(&self, h: u32, u: u32, f: impl FnOnce(&tray::Icon)) {
+        tray::with_icons(|icons| {
+            if let Some(ic) = icons.and_then(|v| v.iter().find(|i| i.hwnd == h && i.uid == u && i.active())) {
+                f(ic);
+            }
+        });
     }
 
     fn with_icon(&self, id: u32, f: impl FnOnce(&tray::Icon)) {
         let Some(&(h, u)) = self.shown.get(id.wrapping_sub(ID_ICON) as usize) else { return };
-        tray::with_icons(|icons| {
-            if let Some(ic) = icons.and_then(|v| v.iter().find(|i| i.hwnd == h && i.uid == u && i.active())) {
-                f(ic);
+        self.with_icon_key(h, u, f);
+    }
+
+    fn close_popup_key(&self, h: u32, u: u32) {
+        self.with_icon_key(h, u, |ic| {
+            if ic.version >= 4 {
+                tray::send_mouse(ic, NIN_POPUPCLOSE);
             }
         });
     }
@@ -53,14 +90,35 @@ impl Content for TrayFly {
 
     fn closing(&mut self) {
         if let Some(id) = self.hot.take() {
-            self.with_icon(id, |ic| tray::send_mouse(ic, NIN_POPUPCLOSE));
+            if let Some(&(h, u)) = self.shown.get(id.wrapping_sub(ID_ICON) as usize) {
+                if !cursor_on_same_process(h) {
+                    self.close_popup_key(h, u);
+                }
+            }
+        }
+        if let Some(((h, u), _)) = self.pending_close.take() {
+            if !cursor_on_same_process(h) {
+                self.close_popup_key(h, u);
+            }
         }
         tray::stop();
     }
 
     fn period_ms(&self) -> u32 {
-        // repaint while "Loading…" can still turn into "Nothing running"
+        // repaint while "Loading…" can still turn into "Nothing running" and expire delayed popup closes
         500
+    }
+
+    fn tick(&mut self) {
+        if let Some(((h, u), left_at)) = self.pending_close {
+            if cursor_on_same_process(h) {
+                // Pointer is currently inside the app's own hover popup (e.g. WeChat): keep it alive
+                self.pending_close = Some(((h, u), Instant::now()));
+            } else if left_at.elapsed().as_millis() >= POPUP_GRACE_MS {
+                self.pending_close = None;
+                self.close_popup_key(h, u);
+            }
+        }
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
@@ -129,21 +187,39 @@ impl Content for TrayFly {
         if id == self.hot {
             return;
         }
-        if let Some(old) = self.hot {
-            self.with_icon(old, |ic| {
-                if ic.version >= 4 {
-                    tray::send_mouse(ic, NIN_POPUPCLOSE);
-                }
-            });
-        }
+        let prev = self.hot.take();
         self.hot = id;
-        if let Some(new) = id {
-            self.with_icon(new, |ic| {
-                tray::send_mouse(ic, WM_MOUSEMOVE);
-                if ic.version >= 4 {
-                    tray::send_mouse(ic, NIN_POPUPOPEN);
+        match id {
+            Some(new) => {
+                let new_key = self.shown.get(new.wrapping_sub(ID_ICON) as usize).copied();
+                if let Some(((ph, pu), _)) = self.pending_close.take() {
+                    if new_key != Some((ph, pu)) {
+                        self.close_popup_key(ph, pu);
+                    }
                 }
-            });
+                if let Some(old) = prev {
+                    if let Some(&(oh, ou)) = self.shown.get(old.wrapping_sub(ID_ICON) as usize) {
+                        if new_key != Some((oh, ou)) {
+                            self.close_popup_key(oh, ou);
+                        }
+                    }
+                }
+                self.with_icon(new, |ic| {
+                    tray::send_mouse(ic, WM_MOUSEMOVE);
+                    if ic.version >= 4 {
+                        tray::send_mouse(ic, NIN_POPUPOPEN);
+                    }
+                });
+            }
+            None => {
+                // Leaving the icon: defer NIN_POPUPCLOSE so the user can move the cursor onto an
+                // app-owned hover popup (such as WeChat's new-message/ignore card) without it vanishing.
+                if let Some(old) = prev {
+                    if let Some(&(oh, ou)) = self.shown.get(old.wrapping_sub(ID_ICON) as usize) {
+                        self.pending_close = Some(((oh, ou), Instant::now()));
+                    }
+                }
+            }
         }
     }
 
@@ -155,14 +231,18 @@ impl Content for TrayFly {
         if id < ID_ICON {
             return Cmd::None;
         }
+        // Clear hover/pending close so we do not immediately dismiss a popup the app opens on click
+        // (e.g. WeChat's unread-message card). If the app activates its main window, WM_ACTIVATE
+        // closes this flyout automatically.
+        self.hot = None;
+        self.pending_close = None;
         self.with_icon(id, |ic| {
             tray::send_mouse(ic, WM_LBUTTONUP);
             if ic.version >= 3 {
                 tray::send_mouse(ic, NIN_SELECT);
             }
         });
-        // a left click usually opens the app's window: get out of its way
-        Cmd::Close
+        Cmd::None
     }
 
     fn right_click(&mut self, id: u32) -> Cmd {
