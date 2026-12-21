@@ -1,1 +1,64 @@
+name: Apply Dock Scroll Patch and Build
 
+on:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/apply-dock-scroll.yml
+      - dock-scroll.patch
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply-and-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Apply dock-scroll.patch
+        shell: pwsh
+        run: |
+          if (Test-Path dock-scroll.patch) {
+            git apply --ignore-whitespace dock-scroll.patch
+          }
+
+      - name: Install Rust (GNU)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target\release\macdock.exe -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\target\release\macdock.exe.sha256", "$hash  macdock.exe`n")
+
+      - name: Commit patched src/dock.rs and clean up patch
+        shell: pwsh
+        run: |
+          if (Test-Path dock-scroll.patch) {
+            git config user.name "yelingmilo"
+            git config user.email "42406151+yelingmilo@users.noreply.github.com"
+            git add src/dock.rs
+            git rm dock-scroll.patch
+            git commit -m "feat(dock): cap dock width and support wheel/drag horizontal scrolling"
+            git push origin HEAD:master
+          }
+
+      - name: Upload built exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macdock-dock-scroll
+          path: |
+            target/release/macdock.exe
+            target/release/macdock.exe.sha256
