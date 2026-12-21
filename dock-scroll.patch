@@ -1,0 +1,574 @@
+diff --git a/src/dock.rs b/src/dock.rs
+--- a/src/dock.rs
++++ b/src/dock.rs
+@@ -8,8 +8,8 @@
+ use std::time::{Duration, Instant};
+ 
+ use tiny_skia::{
+-    Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Pattern, PathBuilder, Pixmap, PixmapPaint,
+-    Point, Rect, SpreadMode, Stroke, Transform,
++    Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Pattern, PathBuilder,
++    Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke, Transform,
+ };
+ use windows::core::{w, PCWSTR};
+ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+@@ -17,7 +17,7 @@
+ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+ use windows::Win32::System::Power::SetSuspendState;
+ use windows::Win32::System::Shutdown::LockWorkStation;
+-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
++use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_SHIFT};
+ use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA};
+ use windows::Win32::UI::WindowsAndMessaging::*;
+ 
+@@ -75,6 +75,8 @@
+     Down,
+     Up,
+     RightUp,
++    Wheel(i32),
++    CaptureLost,
+     Refresh,
+     DisplayChanged,
+     DisplaySettled,
+@@ -147,6 +149,17 @@
+         WM_LBUTTONDOWN => ev(h, DockEv::Down),
+         WM_LBUTTONUP => ev(h, DockEv::Up),
+         WM_RBUTTONUP => ev(h, DockEv::RightUp),
++        WM_MOUSEWHEEL => {
++            let delta = ((w.0 >> 16) as u16 as i16) as i32;
++            ev(h, DockEv::Wheel(-delta));
++            return LRESULT(0);
++        }
++        WM_MOUSEHWHEEL => {
++            let delta = ((w.0 >> 16) as u16 as i16) as i32;
++            ev(h, DockEv::Wheel(delta));
++            return LRESULT(0);
++        }
++        WM_CAPTURECHANGED => ev(h, DockEv::CaptureLost),
+         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+         crate::preview::WM_PREVIEW_POINTER => ev(h, DockEv::Wake),
+         WM_TIMER => match w.0 {
+@@ -458,6 +471,13 @@
+     dragging: bool,
+     drag_out: bool,
+     drag_x: f64,
++    // horizontal scroll when dock content exceeds max visible plate width
++    scroll_x: f64,
++    scroll_target: f64,
++    scroll_max: f64,
++    scroll_drag: bool,
++    scroll_drag_moved: bool,
++    scroll_drag_origin: f64,
+     // the last foreground window that isn't ours
+     pub last_app: HWND,
+     // badges
+@@ -498,6 +518,18 @@
+     fn plate_h(&self) -> f64 {
+         self.b() + PAD * 2.0
+     }
++    /// Maximum visible plate width in DIPs before horizontal scrolling engages.
++    fn max_plate_w(&self) -> f64 {
++        (self.screen_w * 0.72).clamp(360.0, (self.screen_w - 64.0).max(360.0))
++    }
++    /// Horizontal DIP bounds of the interactive/visible icon viewport.
++    fn visible_x_bounds(&self) -> (f64, f64) {
++        if self.scroll_max > 0.5 {
++            (self.plate_left + 6.0, self.plate_left + self.plate_w - 6.0)
++        } else {
++            (0.0, self.win_w)
++        }
++    }
+     fn win_x(&self) -> f64 {
+         self.display.rect.left as f64 / self.dpi + (self.screen_w - self.win_w) / 2.0
+     }
+@@ -521,6 +553,7 @@
+             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
+             hide: 0.0, maximized_covered: false, peek_until: now, last_near: now,
+             pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
++            scroll_x: 0.0, scroll_target: 0.0, scroll_max: 0.0, scroll_drag: false, scroll_drag_moved: false, scroll_drag_origin: 0.0,
+             last_app: unsafe { GetForegroundWindow() },
+             seen: None, toasts: Vec::new(), toast_job: None, look_pending: false, preview_hover: None, preview_leave: None, preview_timer: false, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0), power_icon_px: 0, tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
+         }
+@@ -1220,14 +1253,9 @@
+         }
+     }
+ 
+-    /// Like macOS: the dock grows to the screen edges, then its icons shrink so everything still fits.
++    /// Keep icons at their configured size; overflowing icons scroll inside the capped plate.
+     fn fit_icons(&mut self) {
+-        let n: f64 = self.items.iter().filter(|i| !i.leaving).map(|i| i.wide).sum();
+-        if n == 0.0 {
+-            return;
+-        }
+-        let b = (self.screen_w - 2.0 * 16.0 - PAD_X * 2.0 - 1.0) / (n * 1.14);
+-        let next = if b >= self.cfg.icon_size { f64::MAX } else { b.floor() };
++        let next = f64::MAX;
+         if next != self.fit_b {
+             self.fit_b = next;
+             if self.should_reserve() {
+@@ -1239,12 +1267,12 @@
+         }
+     }
+ 
+-    /// The window only needs to be as wide as a fully magnified dock plus room for the label.
++    /// The window only needs to be as wide as the capped dock plate plus room for magnification/labels.
+     fn fit_window(&mut self) {
+         let (b, gap) = (self.b(), self.gap());
+-        self.win_w = self
+-            .screen_w
+-            .min(self.items.iter().map(|i| i.wide).sum::<f64>() * (b * self.cfg.magnify + gap) + PAD_X * 2.0 + 2.0 * gap + 320.0);
++        let raw_w = self.items.iter().map(|i| i.wide).sum::<f64>() * (b * self.cfg.magnify + gap) + PAD_X * 2.0 + 2.0 * gap + 320.0;
++        let capped_w = self.max_plate_w() + 200.0;
++        self.win_w = self.screen_w.min(raw_w.min(capped_w));
+         self.win_h = self.bottom_gap() + self.plate_h() + b * (self.cfg.magnify - 1.0) + 64.0;
+     }
+ 
+@@ -1344,14 +1372,46 @@
+     }
+ 
+     fn item_at(&self, x: f64) -> Option<usize> {
++        let (vl, vr) = self.visible_x_bounds();
++        if x < vl || x > vr {
++            return None;
++        }
+         let g = self.gap() / 2.0;
+-        self.items.iter().position(|i| !i.leaving && x >= i.x - g && x < i.x + i.size * i.wide + g)
++        self.items.iter().position(|i| {
++            !i.leaving
++                && x >= (i.x - g).max(vl)
++                && x < (i.x + i.size * i.wide + g).min(vr)
++        })
+     }
+ 
+     fn index_of(&self, key: &str) -> Option<usize> {
+         self.items.iter().position(|i| i.key == key)
+     }
+ 
++    fn on_wheel(&mut self, delta: i32) {
++        if self.scroll_max <= 0.5 || delta == 0 {
++            return;
++        }
++        crate::fan::hide();
++        crate::preview::hide();
++        self.preview_leave = None;
++        self.preview_timer = false;
++        unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
++        let step = (self.b() + self.gap()) * 1.6;
++        self.scroll_target = (self.scroll_target + (delta as f64 / 120.0) * step).clamp(0.0, self.scroll_max);
++        self.last_near = Instant::now();
++        self.wake();
++    }
++
++    fn on_capture_lost(&mut self) {
++        self.scroll_drag = false;
++        self.scroll_drag_moved = false;
++        self.pressed = None;
++        self.dragging = false;
++        self.drag_out = false;
++        self.wake();
++    }
++
+     fn on_down(&mut self) {
+         crate::fan::hide();
+         crate::preview::hide();
+@@ -1360,10 +1420,33 @@
+         unsafe { let _ = KillTimer(self.hwnd, TIMER_PREVIEW); }
+         let p = self.cursor();
+         self.press_pt = p;
+-        self.pressed = self.item_at(p.0).map(|i| self.items[i].key.clone());
+         self.dragging = false;
+         self.drag_out = false;
+-        if self.pressed.is_some() {
++        self.scroll_drag = false;
++        self.scroll_drag_moved = false;
++        self.scroll_drag_origin = self.scroll_target;
++
++        let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
++        let in_plate = p.0 >= self.plate_left
++            && p.0 <= self.plate_left + self.plate_w
++            && p.1 >= self.win_h - self.bottom_gap() - self.plate_h() - 6.0
++            && p.1 <= self.win_h + 2.0;
++        let on_left_arrow = self.scroll_max > 0.5 && self.scroll_x > 1.0 && p.0 >= self.plate_left && p.0 < self.plate_left + 22.0;
++        let on_right_arrow = self.scroll_max > 0.5 && self.scroll_x < self.scroll_max - 1.0 && p.0 > self.plate_left + self.plate_w - 22.0 && p.0 <= self.plate_left + self.plate_w;
++
++        if self.scroll_max > 0.5 && in_plate && (shift || on_left_arrow || on_right_arrow) {
++            self.pressed = None;
++            self.scroll_drag = true;
++            unsafe { SetCapture(self.hwnd); }
++            self.wake();
++            return;
++        }
++
++        self.pressed = self.item_at(p.0).map(|i| self.items[i].key.clone());
++        if self.pressed.is_none() && self.scroll_max > 0.5 && in_plate {
++            self.scroll_drag = true;
++        }
++        if self.pressed.is_some() || self.scroll_drag {
+             unsafe {
+                 SetCapture(self.hwnd);
+             }
+@@ -1371,16 +1454,37 @@
+         self.wake();
+     }
+ 
+-    /// Called every frame while an item is pressed: start a drag, follow it, reorder pinned items.
++    /// Called every frame while an item is pressed or the dock is being drag-scrolled.
+     fn track_drag(&mut self) {
++        let (mx, my) = self.cursor();
++        if self.scroll_drag {
++            let dx = mx - self.press_pt.0;
++            if dx.abs() > 4.0 {
++                self.scroll_drag_moved = true;
++            }
++            if self.scroll_drag_moved {
++                self.scroll_target = (self.scroll_drag_origin - dx).clamp(0.0, self.scroll_max);
++                self.scroll_x = self.scroll_target;
++            }
++            return;
++        }
+         let Some(key) = self.pressed.clone() else { return };
+         let Some(from) = self.index_of(&key) else {
+             self.pressed = None;
+             return;
+         };
+-        let (mx, my) = self.cursor();
+         if !self.dragging {
+             let (dx, dy) = ((mx - self.press_pt.0).abs(), (my - self.press_pt.1).abs());
++            if !self.items[from].pinned() && self.scroll_max > 0.5 && dx > 6.0 && dx >= dy {
++                // Dragging horizontally on any non-pinned icon pans the scrollable dock
++                self.pressed = None;
++                self.scroll_drag = true;
++                self.scroll_drag_moved = true;
++                self.scroll_drag_origin = self.scroll_target;
++                self.scroll_target = (self.scroll_drag_origin - (mx - self.press_pt.0)).clamp(0.0, self.scroll_max);
++                self.scroll_x = self.scroll_target;
++                return;
++            }
+             if self.items[from].pinned() && (dx > 8.0 || dy > 8.0) {
+                 self.dragging = true;
+             } else {
+@@ -1389,6 +1493,14 @@
+         }
+         self.drag_x = mx;
+         self.drag_out = my < self.win_h - self.bottom_gap() - self.plate_h() - 60.0;
++        // Gently auto-scroll when dragging a pinned icon near the edges of an overflowing dock
++        if self.scroll_max > 0.5 && !self.drag_out {
++            if mx < self.plate_left + 32.0 {
++                self.scroll_target = (self.scroll_target - 8.0).clamp(0.0, self.scroll_max);
++            } else if mx > self.plate_left + self.plate_w - 32.0 {
++                self.scroll_target = (self.scroll_target + 8.0).clamp(0.0, self.scroll_max);
++            }
++        }
+         // reorder as the dragged icon passes a neighbour's centre
+         for oi in 0..self.items.len() {
+             let other = &self.items[oi];
+@@ -1408,6 +1520,22 @@
+         unsafe {
+             let _ = ReleaseCapture();
+         }
++        if self.scroll_drag {
++            let moved = self.scroll_drag_moved;
++            self.scroll_drag = false;
++            self.scroll_drag_moved = false;
++            self.wake();
++            if !moved && self.scroll_max > 0.5 {
++                let (mx, _) = self.cursor();
++                let page = (self.b() + self.gap()) * 3.0;
++                if mx >= self.plate_left && mx < self.plate_left + 22.0 && self.scroll_x > 1.0 {
++                    self.scroll_target = (self.scroll_target - page).clamp(0.0, self.scroll_max);
++                } else if mx > self.plate_left + self.plate_w - 22.0 && mx <= self.plate_left + self.plate_w && self.scroll_x < self.scroll_max - 1.0 {
++                    self.scroll_target = (self.scroll_target + page).clamp(0.0, self.scroll_max);
++                }
++            }
++            return None;
++        }
+         let key = self.pressed.take()?;
+         self.wake();
+         let idx = self.index_of(&key)?;
+@@ -2018,7 +2146,7 @@
+             self.awake = false;
+             return;
+         }
+-        if self.pressed.is_some() {
++        if self.pressed.is_some() || self.scroll_drag {
+             self.track_drag();
+         }
+         self.glass_tick();
+@@ -2044,7 +2172,7 @@
+         let hiding = self.effective_auto_hide();
+         let kh = self.cfg.ease(dt, 13.0, self.cfg.hide_speed);
+         if hiding {
+-            if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || crate::fan::is_open() || crate::preview::contains_cursor() {
++            if hovering || self.dragging || self.scroll_drag || self.pressed.is_some() || self.at_bottom_edge() || crate::fan::is_open() || crate::preview::contains_cursor() {
+                 self.last_near = now;
+             }
+             // linger a moment after the pointer leaves, like macOS
+@@ -2055,11 +2183,15 @@
+         }
+ 
+         // magnification targets come from the resting layout so they don't feed back on themselves
++        let max_pw = self.max_plate_w();
+         let rest_w = self.width(|_| 1.0) + PAD_X * 2.0;
+-        let mut x = (self.win_w - rest_w) / 2.0 + PAD_X;
++        let rest_plate_w = rest_w.min(max_pw);
++        let rest_max_scroll = (rest_w - rest_plate_w).max(0.0);
++        let rest_plate_left = (self.win_w - rest_plate_w) / 2.0;
++        let mut x = rest_plate_left + PAD_X - self.scroll_x.min(rest_max_scroll);
+         let r = b * 2.9;
+         let (k, kp) = (self.cfg.ease(dt, 17.0, self.cfg.magnify_speed), self.cfg.ease(dt, 9.0, 1.0));
+-        let mut settled = !self.dragging && self.pressed.is_none();
++        let mut settled = !self.dragging && !self.scroll_drag && self.pressed.is_none();
+         let fg = unsafe { GetForegroundWindow() };
+         for it in &mut self.items {
+             if it.sep_before {
+@@ -2068,7 +2200,7 @@
+             let center = x + b * it.wide * it.presence / 2.0;
+             x += (b * it.wide + gap) * it.presence;
+             let mut target = 1.0;
+-            if hovering && it.wide <= 1.0 {
++            if hovering && !self.scroll_drag && it.wide <= 1.0 {
+                 let d = (mx - center).abs();
+                 if d < r {
+                     target = 1.0 + (mag - 1.0) * ((std::f64::consts::PI * d / r).cos() + 1.0) / 2.0;
+@@ -2089,13 +2221,28 @@
+         self.items.retain(|i| !(i.leaving && i.presence < 0.02));
+ 
+         let content_w = self.width(|i| i.scale);
+-        self.plate_w = content_w + PAD_X * 2.0;
++        let total_w = content_w + PAD_X * 2.0;
++        self.plate_w = total_w.min(max_pw);
+         self.plate_left = (self.win_w - self.plate_w) / 2.0;
++        self.scroll_max = (total_w - self.plate_w).max(0.0);
++        self.scroll_target = self.scroll_target.clamp(0.0, self.scroll_max);
++        if self.scroll_drag {
++            self.scroll_x = self.scroll_target;
++        } else {
++            let ks = self.cfg.ease(dt, 18.0, 1.0);
++            self.scroll_x = approach(self.scroll_x, self.scroll_target, ks).clamp(0.0, self.scroll_max);
++            if (self.scroll_x - self.scroll_target).abs() > 0.05 {
++                settled = false;
++            } else {
++                self.scroll_x = self.scroll_target;
++            }
++        }
+ 
+-        // place icons left to right
++        // place icons left to right, shifted by scroll_x
++        let (vis_l, vis_r) = self.visible_x_bounds();
+         self.hovered = None;
+         self.seps.clear();
+-        let mut x = self.plate_left + PAD_X;
++        let mut x = self.plate_left + PAD_X - self.scroll_x;
+         for (idx, it) in self.items.iter_mut().enumerate() {
+             if it.sep_before {
+                 self.seps.push(x + gap * 0.5);
+@@ -2126,7 +2273,9 @@
+             if it.dot != want {
+                 settled = false;
+             }
+-            if hovering && !self.dragging && mx >= x - gap / 2.0 && mx < x + size * it.wide + gap / 2.0 {
++            if hovering && !self.dragging && !self.scroll_drag && mx >= vis_l && mx <= vis_r
++                && mx >= (x - gap / 2.0).max(vis_l) && mx < (x + size * it.wide + gap / 2.0).min(vis_r)
++            {
+                 self.hovered = Some(idx);
+             }
+             x += (b * it.scale * it.wide + gap) * it.presence;
+@@ -2137,7 +2286,7 @@
+             use crate::dropfiles::Zone;
+             let (d, wx, wy) = (self.dpi, self.win_x(), self.win_y() + self.slide());
+             let mut zones: Vec<(i32, i32, i32, i32, Zone)> = self.items.iter()
+-                .filter(|it| !it.leaving)
++                .filter(|it| !it.leaving && it.x + it.size * it.wide > vis_l && it.x < vis_r)
+                 .map(|it| {
+                     let g = gap / 2.0;
+                     let zone = if it.trash {
+@@ -2148,9 +2297,9 @@
+                         Zone::Open
+                     };
+                     (
+-                        ((wx + it.x - g) * d).round() as i32,
++                        ((wx + (it.x - g).max(vis_l)) * d).round() as i32,
+                         ((wy + plate_bottom - PAD - it.size - 8.0) * d).round() as i32,
+-                        ((wx + it.x + it.size * it.wide + g) * d).round() as i32,
++                        ((wx + (it.x + it.size * it.wide + g).min(vis_r)) * d).round() as i32,
+                         ((wy + self.win_h) * d).round() as i32,
+                         zone,
+                     )
+@@ -2363,7 +2512,7 @@
+             self.hovered.map_or(u64::MAX, |h| h as u64),
+             self.label.as_ref().map_or(0, |l| l.1.data().as_ptr() as u64),
+             self.frost.as_ref().map_or(0, |p| p.data().as_ptr() as u64),
+-            self.dragging as u64 | (self.drag_out as u64) << 1, f(self.drag_x),
++            self.dragging as u64 | (self.drag_out as u64) << 1 | (self.scroll_drag as u64) << 2, f(self.drag_x), f(self.scroll_x), f(self.scroll_max),
+         ];
+         for it in &self.items {
+             let pressed = self.pressed.as_deref() == Some(it.key.as_str());
+@@ -2552,7 +2701,7 @@
+             let px = pm.data_mut();
+             let cy = ((plate_bottom - 3.5 + slide) * dpi).round() as i32;
+             let r = (3.0 * dpi).round().max(1.0) as i32;
+-            for it in self.items.iter_mut().filter(|i| i.size >= 0.5) {
++            for it in self.items.iter_mut().filter(|i| i.size >= 0.5 && i.x + i.size * i.wide > self.plate_left && i.x < self.plate_left + self.plate_w) {
+                 let cx = ((it.x + it.size / 2.0) * dpi).round() as i32;
+                 let dark = dot_dark_on(px, w, h, cx, cy, r, it.dot_dark).unwrap_or(!self.system_dark);
+                 if dark != it.dot_dark {
+@@ -2593,11 +2742,52 @@
+                 self.snow.draw(&mut pm, base, crate::dock_snow::Plate { left: pl, top: pt, width: pwid, radius: RADIUS as f32 }, !self.system_dark);
+             }
+         }
++        // When icons overflow the capped plate width, build a horizontal alpha-fade clip mask
++        // spanning the full height (so magnified icons above the plate aren't cut vertically).
++        let can_left = self.scroll_max > 0.5 && self.scroll_x > 1.0;
++        let can_right = self.scroll_max > 0.5 && self.scroll_x < self.scroll_max - 1.0;
++        let clip_mask = if self.scroll_max > 0.5 {
++            Mask::new(pw.max(1), ph.max(1)).map(|mut m| {
++                let w = m.width() as usize;
++                let h = m.height() as usize;
++                let cl = ((self.plate_left + 6.0) * dpi) as f64;
++                let cr = ((self.plate_left + self.plate_w - 6.0) * dpi) as f64;
++                let fade = (24.0 * dpi).max(1.0);
++                let mut row = vec![0u8; w];
++                for (px_x, cell) in row.iter_mut().enumerate() {
++                    let xf = px_x as f64 + 0.5;
++                    if xf < cl || xf > cr {
++                        *cell = 0;
++                    } else {
++                        let mut a = 1.0f64;
++                        if can_left && xf < cl + fade {
++                            a = a.min(((xf - cl) / fade).clamp(0.0, 1.0));
++                        }
++                        if can_right && xf > cr - fade {
++                            a = a.min(((cr - xf) / fade).clamp(0.0, 1.0));
++                        }
++                        *cell = (a * 255.0).round() as u8;
++                    }
++                }
++                let data = m.data_mut();
++                for y in 0..h {
++                    data[y * w..(y + 1) * w].copy_from_slice(&row);
++                }
++                m
++            })
++        } else {
++            None
++        };
++        let mask_ref = clip_mask.as_ref();
++
+         for &sx in &self.seps {
++            if self.scroll_max > 0.5 && (sx < self.plate_left + 4.0 || sx > self.plate_left + self.plate_w - 4.0) {
++                continue;
++            }
+             if let Some(r) = Rect::from_xywh(sx as f32, pt + 11.0, 1.0, phgt - 22.0) {
+                 let mut paint = Paint::default();
+                 paint.set_color(if self.system_dark { white(0x70) } else { Color::from_rgba8(32, 32, 32, 0x50) });
+-                pm.fill_rect(r, &paint, base, None);
++                pm.fill_rect(r, &paint, base, mask_ref);
+             }
+         }
+ 
+@@ -2633,6 +2823,11 @@
+             };
+             let ix = if is_pressed && self.dragging { self.drag_x - it.size / 2.0 } else { it.x };
+             let iy = plate_bottom - PAD - it.size - bounce;
++            let unclipped = is_pressed && self.dragging;
++            if !unclipped && self.scroll_max > 0.5 && (ix + it.size * it.wide < self.plate_left - 4.0 || ix > self.plate_left + self.plate_w + 4.0) {
++                continue;
++            }
++            let item_mask = if unclipped { None } else { mask_ref };
+             let opacity = if is_pressed {
+                 if self.dragging { if self.drag_out { 0.45 } else { 0.9 } } else { 0.6 }
+             } else {
+@@ -2642,7 +2837,7 @@
+                 let s = (it.size / ic.height() as f64) as f32;
+                 let tf = base.pre_translate(ix as f32, iy as f32).pre_scale(s, s);
+                 let pp = PixmapPaint { opacity: opacity as f32, quality: FilterQuality::Bilinear, ..Default::default() };
+-                pm.draw_pixmap(0, 0, ic.as_ref().as_ref(), &pp, tf, None);
++                pm.draw_pixmap(0, 0, ic.as_ref().as_ref(), &pp, tf, item_mask);
+             }
+             let a = it.dot * it.presence;
+             if a > 0.01 {
+@@ -2659,18 +2854,19 @@
+                     } else {
+                         paint.set_color(Color::from_rgba8(0xF2, 0xF2, 0xF2, (0xE0 as f64 * a) as u8));
+                     }
+-                    pm.fill_path(&c, &paint, FillRule::Winding, base, None);
++                    pm.fill_path(&c, &paint, FillRule::Winding, base, item_mask);
+                 }
+             }
+             if it.badge > 0 {
+-                badges_to_draw.push((idx, ix, iy, opacity));
++                badges_to_draw.push((idx, ix, iy, opacity, unclipped));
+             }
+         }
+ 
+         // badges over every icon (a neighbour's corner overlaps them), under the label
+-        for (idx, ix, iy, op) in badges_to_draw {
++        for (idx, ix, iy, op, unclipped) in badges_to_draw {
+             let it = &self.items[idx];
+             let Some((_, txt)) = &it.badge_text else { continue };
++            let item_mask = if unclipped { None } else { mask_ref };
+             let s = it.size / b; // scaled with the icon
+             let h = badge_h * s;
+             let text_scale = s / self.cfg.magnify; // text was rasterized for the fully magnified size
+@@ -2684,17 +2880,49 @@
+                 // soft shadow: a slightly bigger, faint dark pill one pixel down
+                 if let Some(sh) = gfx::rrect((bx - 0.5) as f32, (by + 0.5) as f32, (bw + 1.0) as f32, (h + 1.0) as f32, (h / 2.0 + 0.5) as f32) {
+                     paint.set_color(Color::from_rgba8(0, 0, 0, (0x30 as f64 * op) as u8));
+-                    pm.fill_path(&sh, &paint, FillRule::Winding, base, None);
++                    pm.fill_path(&sh, &paint, FillRule::Winding, base, item_mask);
+                 }
+                 paint.set_color(Color::from_rgba8(0x30, 0x3B, 0xFF, (255.0 * op) as u8)); // macOS system red
+-                pm.fill_path(&pill, &paint, FillRule::Winding, base, None);
++                pm.fill_path(&pill, &paint, FillRule::Winding, base, item_mask);
+             }
+             let tx = bx + (bw - tw) / 2.0;
+             let ty = by + (h - th) / 2.0 - h * 0.02;
+             let k = (text_scale / dpi) as f32; // pixmap pixels → DIPs, then to the badge's scale
+             let tf = base.pre_translate(tx as f32, ty as f32).pre_scale(k, k);
+             let pp = PixmapPaint { opacity: op as f32, quality: FilterQuality::Bilinear, ..Default::default() };
+-            pm.draw_pixmap(0, 0, txt.as_ref(), &pp, tf, None);
++            pm.draw_pixmap(0, 0, txt.as_ref(), &pp, tf, item_mask);
++        }
++
++        // Subtle left/right chevrons on the plate edges when more icons are hidden off-edge
++        if can_left || can_right {
++            let cy = pt + phgt * 0.5;
++            let mut stroke = Stroke::default();
++            stroke.width = 2.0;
++            stroke.line_cap = LineCap::Round;
++            stroke.line_join = LineJoin::Round;
++            let mut paint = Paint::default();
++            paint.anti_alias = true;
++            paint.set_color(if self.system_dark { white(0xCC) } else { Color::from_rgba8(28, 28, 28, 0xAA) });
++            if can_left {
++                let cx = pl + 11.5;
++                let mut pb = PathBuilder::new();
++                pb.move_to(cx + 3.0, cy - 6.0);
++                pb.line_to(cx - 2.5, cy);
++                pb.line_to(cx + 3.0, cy + 6.0);
++                if let Some(p) = pb.finish() {
++                    pm.stroke_path(&p, &paint, &stroke, base, None);
++                }
++            }
++            if can_right {
++                let cx = pl + pwid - 11.5;
++                let mut pb = PathBuilder::new();
++                pb.move_to(cx - 3.0, cy - 6.0);
++                pb.line_to(cx + 2.5, cy);
++                pb.line_to(cx - 3.0, cy + 6.0);
++                if let Some(p) = pb.finish() {
++                    pm.stroke_path(&p, &paint, &stroke, base, None);
++                }
++            }
+         }
+ 
+         // tooltip label above the hovered icon; fades out where it was
+@@ -2747,6 +2975,8 @@
+             DockEv::Down => self.on_down(),
+             DockEv::Up => return self.on_up(),
+             DockEv::RightUp => return self.context_menu(),
++            DockEv::Wheel(delta) => self.on_wheel(delta),
++            DockEv::CaptureLost => self.on_capture_lost(),
+             DockEv::Refresh => {
+                 self.glass_tick();
+                 let dark = crate::sysctl::system_dark();
