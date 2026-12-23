@@ -114,6 +114,7 @@ pub enum Act {
     /// restore these minimized windows (back to front) and bring `front` forward
     Restore { front: HWND, minimized: Vec<HWND> },
     OpenSettings,
+    OpenBeautify,
     OpenLaunchpad,
 }
 
@@ -1659,6 +1660,7 @@ impl Dock {
             Hide,
             QuitDock,
             Settings,
+            Beautify,
             Launchpad,
             OpenTrash,
             EmptyTrash,
@@ -1703,6 +1705,7 @@ impl Dock {
                 add(Entry::Sep, None);
                 add(Entry::item("Add Shortcut…"), Some(Do::AddShortcut));
                 add(Entry::item("Launchpad"), Some(Do::Launchpad));
+                add(Entry::item("Beautify Dock…"), Some(Do::Beautify));
                 add(Entry::item("Dock Settings…"), Some(Do::Settings));
                 if !self.cfg.menu_bar {
                     add(Entry::Sep, None);
@@ -1779,6 +1782,7 @@ impl Dock {
             Do::Hide => self.set_auto_hide(!self.cfg.auto_hide),
             Do::QuitDock => return Some(Act::Quit),
             Do::Settings => return Some(Act::OpenSettings),
+            Do::Beautify => return Some(Act::OpenBeautify),
             Do::Launchpad => return Some(Act::OpenLaunchpad),
             Do::OpenTrash => shell::launch(TRASH),
             Do::EmptyTrash => {
@@ -2524,6 +2528,17 @@ impl Dock {
             ]);
         }
         k.push(self.snow.gen);
+        k.push(
+            (self.cfg.dock_blur_passes as u64)
+                | ((self.cfg.dock_refraction.to_bits() as u64) << 8)
+                ^ ((self.cfg.dock_specular.to_bits() as u64) << 16)
+                ^ ((self.cfg.dock_vibrancy.to_bits() as u64) << 24)
+                ^ ((self.cfg.dock_glass_opacity.to_bits() as u64) << 32)
+                ^ ((self.cfg.dock_radius.to_bits() as u64) << 40)
+                ^ ((self.cfg.dock_shadow_depth.to_bits() as u64) << 48)
+                ^ ((self.cfg.dock_bounce_power.to_bits() as u64) << 12)
+                ^ ((self.cfg.dock_hover_glow as u64) << 20),
+        );
         k.push(self.backdrop_gen); // last: a frame differing only here redraws just the glass
         k
     }
@@ -2593,26 +2608,30 @@ impl Dock {
 
         let base = Transform::from_scale(dpi as f32, dpi as f32).pre_translate(0.0, slide as f32);
         let (pl, pt, pwid, phgt) = (self.plate_left as f32, plate_top as f32, self.plate_w as f32, (plate_bottom - plate_top) as f32);
-        let plate = gfx::rrect(pl, pt, pwid, phgt, RADIUS as f32);
+        let rad = (self.cfg.dock_radius as f32).clamp(8.0, (phgt * 0.5).max(8.0));
+        let plate = gfx::rrect(pl, pt, pwid, phgt, rad);
         // colours are (b, g, r, a): the surface is BGRA
         let white = |a: u8| Color::from_rgba8(255, 255, 255, a);
 
         if let Some(plate) = &plate {
             // soft drop shadow: stacked, growing, faint pills (cheap stand-in for a blur, redrawn every frame).
             // Only the ring outside the plate is filled: the glass covers the rest.
-            for i in 1..=6 {
-                let g = i as f32 * 1.0;
-                let ring = gfx::rrect(pl - g, pt - g + 1.5, pwid + g * 2.0, phgt + g * 2.0, RADIUS as f32 + g).map(|outer| {
-                    let mut pb = PathBuilder::new();
-                    pb.push_path(&outer);
-                    pb.push_path(plate);
-                    pb.finish()
-                });
-                if let Some(p) = ring.flatten() {
-                    let mut paint = Paint::default();
-                    paint.anti_alias = true;
-                    paint.set_color(Color::from_rgba8(0, 0, 0, 0x03));
-                    pm.fill_path(&p, &paint, FillRule::EvenOdd, base, None);
+            let sh_alpha = (self.cfg.dock_shadow_depth.clamp(0.0, 1.0) * 14.0).round() as u8;
+            if sh_alpha > 0 {
+                for i in 1..=6 {
+                    let g = i as f32 * 1.15;
+                    let ring = gfx::rrect(pl - g, pt - g + 1.5, pwid + g * 2.0, phgt + g * 2.0, rad + g).map(|outer| {
+                        let mut pb = PathBuilder::new();
+                        pb.push_path(&outer);
+                        pb.push_path(plate);
+                        pb.finish()
+                    });
+                    if let Some(p) = ring.flatten() {
+                        let mut paint = Paint::default();
+                        paint.anti_alias = true;
+                        paint.set_color(Color::from_rgba8(0, 0, 0, sh_alpha));
+                        pm.fill_path(&p, &paint, FillRule::EvenOdd, base, None);
+                    }
                 }
             }
             // what is behind the plate, in screen px: the wallpaper, then every app window there, live
@@ -2622,7 +2641,7 @@ impl Dock {
                 right: ((win_x + self.win_w) * dpi).ceil() as i32,
                 bottom: ((win_y + plate_bottom) * dpi).ceil() as i32,
             };
-            let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
+            let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize) ^ ((self.cfg.dock_blur_passes as usize) << 56);
             let cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
                 && self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region);
             if !cached {
@@ -2649,26 +2668,39 @@ impl Dock {
                         b.draw(region, &mut comp);
                     }
                 }
-                gfx::soften(&mut comp);
+                gfx::soften_passes(&mut comp, self.cfg.dock_blur_passes.min(6) as u8);
                 Some(comp)
             }) };
             if let Some(c) = fresh {
                 self.behind = Some((region, self.backdrop_gen, glass_id, c));
             }
             let d = dpi as f32;
+            let gp_hash = ((self.cfg.dock_refraction as f32).to_bits())
+                ^ ((self.cfg.dock_specular as f32).to_bits().rotate_left(7))
+                ^ ((self.cfg.dock_vibrancy as f32).to_bits().rotate_left(13))
+                ^ ((self.cfg.dock_glass_opacity as f32).to_bits().rotate_left(19))
+                ^ (rad.to_bits().rotate_left(23));
             let gkey = [
                 (pl * d * 16.0) as u32, ((pt + slide as f32) * d * 16.0) as u32, (pwid * d * 16.0) as u32, (phgt * d * 16.0) as u32,
-                ((win_x * dpi * 16.0) as u32) ^ ((win_y * dpi * 16.0) as u32).rotate_left(16), (self.backdrop_gen as u32) ^ (glass_id as u32),
+                ((win_x * dpi * 16.0) as u32) ^ ((win_y * dpi * 16.0) as u32).rotate_left(16) ^ gp_hash,
+                (self.backdrop_gen as u32) ^ (glass_id as u32),
             ];
             if !fresh_used(&self.glass_layer, &gkey) || self.glass_layer.is_none() {
+                let gparams = gfx::GlassParams {
+                    refract: (0.9 * self.cfg.dock_refraction as f32).clamp(0.0, 1.8),
+                    specular: (150.0 * self.cfg.dock_specular as f32).clamp(0.0, 255.0),
+                    vibrancy: (self.cfg.dock_vibrancy as f32).clamp(0.5, 2.0),
+                };
+                let wash_top = (self.cfg.dock_glass_opacity.clamp(0.0, 1.0) * 68.0).round() as u8;
+                let wash_bot = (self.cfg.dock_glass_opacity.clamp(0.0, 1.0) * 24.0).round() as u8;
                 self.glass_layer = self.behind.as_ref().map(|c| &c.3).and_then(|g| {
-                    gfx::liquid_glass(
-                        g, pl * d, (pt + slide as f32) * d, pwid * d, phgt * d, RADIUS as f32 * d, 16.0 * d,
+                    gfx::liquid_glass_ex(
+                        g, pl * d, (pt + slide as f32) * d, pwid * d, phgt * d, rad * d, 16.0 * d,
                         ((win_x * dpi) as f32, (win_y * dpi) as f32), (region.left as f32, region.top as f32),
+                        gparams,
                     )
                 }).map(|(mut p, x, y)| {
-                    // the plate's white tint, baked into the cached layer instead of a gradient fill per frame
-                    gfx::white_wash(&mut p, (pt + slide as f32) * d - y as f32, phgt * d, 0x14, 0x06);
+                    gfx::white_wash(&mut p, (pt + slide as f32) * d - y as f32, phgt * d, wash_top, wash_bot);
                     (gkey, p, x, y)
                 });
             }
@@ -2726,20 +2758,22 @@ impl Dock {
             // macOS edge: a faint dark outline for separation, and a thin light rim just inside it,
             // brightest along the top like light catching glass
             let hair = Stroke { width: 1.0 / dpi as f32, ..Default::default() };
-            if let Some(edge) = gfx::rrect(pl, pt, pwid, phgt, RADIUS as f32) {
+            if let Some(edge) = gfx::rrect(pl, pt, pwid, phgt, rad) {
                 let mut dark = Paint::default();
                 dark.anti_alias = true;
                 dark.set_color(Color::from_rgba8(0, 0, 0, 0x38));
                 pm.stroke_path(&edge, &dark, &hair, base, None);
             }
             let inset = 1.0 / dpi as f32;
-            if let (Some(g), Some(rim)) = (grad(0x66, 0x14), gfx::rrect(pl + inset, pt + inset, pwid - inset * 2.0, phgt - inset * 2.0, RADIUS as f32 - inset)) {
+            let rim_top = (102.0 * self.cfg.dock_specular.clamp(0.0, 2.0)).round().clamp(0.0, 220.0) as u8;
+            let rim_bot = (20.0 * self.cfg.dock_specular.clamp(0.0, 2.0)).round().clamp(0.0, 120.0) as u8;
+            if let (Some(g), Some(rim)) = (grad(rim_top, rim_bot), gfx::rrect(pl + inset, pt + inset, pwid - inset * 2.0, phgt - inset * 2.0, (rad - inset).max(1.0))) {
                 paint.shader = g;
                 pm.stroke_path(&rim, &paint, &hair, base, None);
             }
             if self.cfg.festive() && self.cfg.snow {
                 // Christmas: snow lying along the top of the dock (the pointer brushes it off)
-                self.snow.draw(&mut pm, base, crate::dock_snow::Plate { left: pl, top: pt, width: pwid, radius: RADIUS as f32 }, !self.system_dark);
+                self.snow.draw(&mut pm, base, crate::dock_snow::Plate { left: pl, top: pt, width: pwid, radius: rad }, !self.system_dark);
             }
         }
         // When icons overflow the capped plate width, build a horizontal alpha-fade clip mask
@@ -2810,13 +2844,14 @@ impl Dock {
                 continue;
             }
             let is_pressed = pressed_key.as_deref() == Some(it.key.as_str());
+            let bp = self.cfg.dock_bounce_power.clamp(0.0, 1.8) as f64;
             let bounce = {
                 // same as bounce_of, inlined: self is partly borrowed
                 if it.attention_bounce {
                     let cur = it.bounce_t % ATTENTION_CYCLE;
-                    if cur < ATTENTION_HOP { b * 0.9 * (std::f64::consts::PI * cur / ATTENTION_HOP).sin() } else { 0.0 }
+                    if cur < ATTENTION_HOP { b * 0.9 * bp * (std::f64::consts::PI * cur / ATTENTION_HOP).sin() } else { 0.0 }
                 } else if it.bounce_t > 0.0 {
-                    b * 0.55 * (std::f64::consts::PI * (it.bounce_t % LAUNCH_PERIOD) / LAUNCH_PERIOD).sin().abs()
+                    b * 0.55 * bp * (std::f64::consts::PI * (it.bounce_t % LAUNCH_PERIOD) / LAUNCH_PERIOD).sin().abs()
                 } else {
                     0.0
                 }
@@ -2833,6 +2868,31 @@ impl Dock {
             } else {
                 (it.presence * 1.3).min(1.0)
             };
+            if self.hovered == Some(idx) && self.cfg.dock_hover_glow && !self.dragging {
+                let gcx = (ix + it.size * it.wide / 2.0) as f32;
+                let gcy = (iy + it.size * 0.58) as f32;
+                let grad_r = (it.size * 0.72) as f32;
+                let ga = (85.0 * opacity as f32).round() as u8;
+                if let Some(rg) = tiny_skia::RadialGradient::new(
+                    Point::from_xy(gcx, gcy),
+                    Point::from_xy(gcx, gcy),
+                    grad_r,
+                    vec![
+                        GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, ga)),
+                        GradientStop::new(0.55, Color::from_rgba8(255, 215, 160, ga / 2)),
+                        GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    if let Some(gp) = PathBuilder::from_circle(gcx, gcy, grad_r) {
+                        let mut gpaint = Paint::default();
+                        gpaint.shader = rg;
+                        gpaint.blend_mode = tiny_skia::BlendMode::Screen;
+                        pm.fill_path(&gp, &gpaint, FillRule::Winding, base, item_mask);
+                    }
+                }
+            }
             if let Some(ic) = &it.icon {
                 let s = (it.size / ic.height() as f64) as f32;
                 let tf = base.pre_translate(ix as f32, iy as f32).pre_scale(s, s);

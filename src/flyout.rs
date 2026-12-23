@@ -52,12 +52,56 @@ pub fn launch_motion() -> bool {
     motion() && LAUNCH_MOTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct BackdropCfg {
+    pub blur: f32,
+    pub dim: u8,
+    pub vibrancy: f32,
+    pub aurora: bool,
+}
+
+impl Default for BackdropCfg {
+    fn default() -> Self {
+        Self { blur: 9.0, dim: 0x5A, vibrancy: 1.05, aurora: true }
+    }
+}
+
+static BACKDROP_CFG: std::sync::Mutex<BackdropCfg> = std::sync::Mutex::new(BackdropCfg {
+    blur: 9.0,
+    dim: 0x5A,
+    vibrancy: 1.05,
+    aurora: true,
+});
+
+/// Cached 1/8-scale unblurred wallpaper (only ~155 KB at 1080p) for instant slider re-blurring;
+/// dropped when Launchpad closes to keep idle RAM at 0.
+static BACKDROP_SRC: std::sync::Mutex<Option<(u32, u32, std::sync::Arc<Pixmap>)>> = std::sync::Mutex::new(None);
+
 /// The blurred, dimmed wallpaper behind full-screen panels, kept for the next open (screen px).
 static BACKDROP: std::sync::Mutex<Option<std::sync::Arc<Pixmap>>> = std::sync::Mutex::new(None);
+
+pub fn set_backdrop_cfg(cfg: BackdropCfg) {
+    let mut cur = BACKDROP_CFG.lock().unwrap();
+    if *cur != cfg {
+        *cur = cfg;
+        drop(cur);
+        *BACKDROP.lock().unwrap() = None;
+    }
+}
+
+pub fn backdrop_cfg() -> BackdropCfg {
+    *BACKDROP_CFG.lock().unwrap()
+}
+
+/// Drops the 1/8-scale unblurred wallpaper source when Launchpad closes.
+pub fn release_backdrop_src() {
+    *BACKDROP_SRC.lock().unwrap() = None;
+}
 
 /// The wallpaper changed: build the full-screen backdrop again next time it is needed.
 pub fn forget_backdrop() {
     *BACKDROP.lock().unwrap() = None;
+    *BACKDROP_SRC.lock().unwrap() = None;
 }
 
 /// Build the backdrop on a worker (decoding and blurring the wallpaper takes ~150 ms) so the Launchpad's first frame doesn't wait.
@@ -71,31 +115,94 @@ pub fn warm_backdrop() {
     });
 }
 
-/// The wallpaper at `w` x `h`, heavily blurred and dimmed like the macOS Launchpad background.
+/// The wallpaper at `w` x `h`, blurred, vibrance-tuned and dimmed according to Launchpad backdrop settings.
 fn stage_backdrop(w: u32, h: u32) -> std::sync::Arc<Pixmap> {
     let mut cache = BACKDROP.lock().unwrap();
     if let Some(b) = cache.as_ref().filter(|b| b.width() == w && b.height() == h) {
         return b.clone();
     }
+    let cfg = *BACKDROP_CFG.lock().unwrap();
     let mut pm = Pixmap::new(w, h).unwrap();
     pm.fill(Color::from_rgba8(0x1E, 0x22, 0x30, 0xFF));
-    // blur a small copy and stretch it: smooth, and cheap enough to do on open
     let (bw, bh) = ((w / 8).max(8), (h / 8).max(8));
-    // blurred with a margin that is cut off after, so the edges don't fade into the dark outside
     const M: u32 = 8;
-    if let Some(mut small) = gfx::wallpaper(bw + 2 * M, bh + 2 * M) {
-        gfx::blur(&mut small, 9.0);
+    let src_small = {
+        let s = BACKDROP_SRC.lock().unwrap();
+        if let Some((sw, sh, ref p)) = *s {
+            if sw == bw + 2 * M && sh == bh + 2 * M {
+                Some(p.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+    .or_else(|| {
+        let loaded = gfx::wallpaper(bw + 2 * M, bh + 2 * M).map(std::sync::Arc::new);
+        if let Some(ref p) = loaded {
+            *BACKDROP_SRC.lock().unwrap() = Some((bw + 2 * M, bh + 2 * M, p.clone()));
+        }
+        loaded
+    });
+
+    if let Some(src) = src_small {
+        let mut small = (*src).clone();
+        if cfg.blur >= 0.5 {
+            gfx::blur(&mut small, cfg.blur.clamp(0.5, 20.0));
+        }
+        if (cfg.vibrancy - 1.0).abs() >= 0.01 {
+            gfx::saturate_in_place(&mut small, cfg.vibrancy);
+        }
         let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
         let (kx, ky) = (w as f32 / bw as f32, h as f32 / bh as f32);
         let tf = Transform::from_row(kx, 0.0, 0.0, ky, -(M as f32) * kx, -(M as f32) * ky);
         pm.draw_pixmap(0, 0, small.as_ref(), &paint, tf, None);
     }
-    let mut veil = Paint::default();
-    veil.set_color(Color::from_rgba8(0, 0, 0, 0x5A));
-    pm.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &veil, Transform::identity(), None);
+    if cfg.dim > 0 {
+        let mut veil = Paint::default();
+        veil.set_color(Color::from_rgba8(0, 0, 0, cfg.dim));
+        pm.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &veil, Transform::identity(), None);
+    }
     let b = std::sync::Arc::new(pm);
     *cache = Some(b.clone());
     b
+}
+
+/// Draws a subtle, low-cost animated aurora ambient light drift onto `frame` using a 1/12-scale strip.
+fn draw_aurora_drift(frame: &mut Pixmap, elapsed: f32) {
+    let (w, h) = (frame.width(), frame.height());
+    let (aw, ah) = ((w / 12).max(16), (h / 12).max(16));
+    let Some(mut strip) = Pixmap::new(aw, ah) else { return };
+    let blobs = [
+        (0.28 + 0.14 * (elapsed * 0.35).sin(), 0.25 + 0.10 * (elapsed * 0.27).cos(), 0.42, (230u8, 120u8, 70u8, 42u8)),  // cyan-blue (BGRA)
+        (0.72 + 0.15 * (elapsed * 0.29).cos(), 0.32 + 0.12 * (elapsed * 0.33).sin(), 0.44, (220u8, 90u8, 175u8, 38u8)),  // violet (BGRA)
+        (0.50 + 0.16 * (elapsed * 0.23).sin(), 0.78 + 0.09 * (elapsed * 0.31).cos(), 0.46, (185u8, 210u8, 65u8, 32u8)),  // teal-mint (BGRA)
+    ];
+    for (bx, by, br, (b, g, r, a)) in blobs {
+        let cx = bx * aw as f32;
+        let cy = by * ah as f32;
+        let rad = br * (aw.max(ah) as f32);
+        if let Some(grad) = tiny_skia::RadialGradient::new(
+            tiny_skia::Point::from_xy(cx, cy),
+            tiny_skia::Point::from_xy(cx, cy),
+            rad,
+            vec![
+                tiny_skia::GradientStop::new(0.0, Color::from_rgba8(b, g, r, a)),
+                tiny_skia::GradientStop::new(1.0, Color::from_rgba8(b, g, r, 0)),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut paint = Paint::default();
+            paint.shader = grad;
+            paint.blend_mode = tiny_skia::BlendMode::Screen;
+            strip.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, aw as f32, ah as f32).unwrap(), &paint, Transform::identity(), None);
+        }
+    }
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, blend_mode: tiny_skia::BlendMode::Screen, ..Default::default() };
+    let tf = Transform::from_scale(w as f32 / aw as f32, h as f32 / ah as f32);
+    frame.draw_pixmap(0, 0, strip.as_ref(), &paint, tf, None);
 }
 
 /// Straight (r, g, b, a) to the BGRA layout our surfaces use.
@@ -980,6 +1087,9 @@ impl Flyout {
         }
         let Some(frame) = self.stage_pm.as_mut() else { return };
         frame.data_mut().copy_from_slice(back.data());
+        if motion() && backdrop_cfg().aurora {
+            draw_aurora_drift(frame, self.born.elapsed().as_secs_f32());
+        }
         // the icons settle from slightly larger, as on macOS: scale about the screen's centre
         let z = 1.0 + 0.08 * (1.0 - e);
         let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));

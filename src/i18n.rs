@@ -38,6 +38,10 @@ pub fn set(setting: &str) {
     LANG.store(resolve(setting) as u8, Ordering::Relaxed);
 }
 
+pub fn is_zh() -> bool {
+    lang() == Lang::ZhCn
+}
+
 pub fn lang() -> Lang {
     match LANG.load(Ordering::Relaxed) {
         n if n == Lang::ZhCn as u8 => Lang::ZhCn,
@@ -450,6 +454,7 @@ fn zh(s: &str) -> Option<&'static str> {
         "Turn Hiding Off" => "关闭自动隐藏",
         "Show Recent Apps" => "显示最近使用的应用",
         "Show Downloads Stack" => "显示下载文件堆栈",
+        "Beautify Dock…" => "美化程序坞…",
         "Dock Settings…" => "程序坞设置…",
         "Add Shortcut…" => "添加快捷方式…",
         "Add Shortcut to Dock" => "添加快捷方式到程序坞",

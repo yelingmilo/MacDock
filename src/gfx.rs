@@ -695,7 +695,17 @@ pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
 
 /// A light blur (about 1 px): two [1 2 1] passes each way, in integers. Cheap enough to run on every
 /// frame of video behind the dock.
+#[allow(dead_code)]
 pub fn soften(pm: &mut Pixmap) {
+    soften_passes(pm, 2);
+}
+
+/// Configurable multi-pass [1 2 1] integer blur (0 = crisp, 2 = default, up to 6 = frosted).
+pub fn soften_passes(pm: &mut Pixmap, passes: u8) {
+    let passes = passes.min(6);
+    if passes == 0 {
+        return;
+    }
     let (w, h) = (pm.width() as usize, pm.height() as usize);
     if w < 3 || h < 3 {
         return;
@@ -703,7 +713,7 @@ pub fn soften(pm: &mut Pixmap) {
     let data = pm.data_mut();
     let mut tmp = vec![0u8; data.len()];
     let row = w * 4;
-    for _ in 0..2 {
+    for _ in 0..passes {
         // horizontal: data -> tmp
         for y in 0..h {
             let (s, d) = (&data[y * row..][..row], &mut tmp[y * row..][..row]);
@@ -723,6 +733,29 @@ pub fn soften(pm: &mut Pixmap) {
                 d[i] = ((a[i] as u16 + 2 * b[i] as u16 + c[i] as u16 + 2) >> 2) as u8;
             }
         }
+    }
+}
+
+/// Adjusts saturation of a premultiplied RGBA pixmap in place without allocating.
+/// `factor` = 1.0 leaves pixels unchanged; >1.0 boosts vibrancy; <1.0 desaturates.
+pub fn saturate_in_place(pm: &mut Pixmap, factor: f32) {
+    if (factor - 1.0).abs() < 0.01 {
+        return;
+    }
+    let f = factor.clamp(0.0, 2.5);
+    let data = pm.data_mut();
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3] as f32;
+        if a == 0.0 {
+            continue;
+        }
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        px[0] = (luma + (r - luma) * f).clamp(0.0, a) as u8;
+        px[1] = (luma + (g - luma) * f).clamp(0.0, a) as u8;
+        px[2] = (luma + (b - luma) * f).clamp(0.0, a) as u8;
     }
 }
 
@@ -1267,8 +1300,28 @@ mod tests {
 /// (`src`, in screen px with its top-left at screen px `src_at`) seen through it, almost sharp, bent inward
 /// within `band` px of the rim like a lens, with a light specular edge brightest along the top.
 /// `origin` is the screen position of device (0, 0). Returns the layer and where it goes.
+#[derive(Clone, Copy)]
+pub struct GlassParams {
+    pub refract: f32,
+    pub specular: f32,
+    pub vibrancy: f32,
+}
+
+impl Default for GlassParams {
+    fn default() -> Self {
+        Self { refract: 0.9, specular: 150.0, vibrancy: 1.0 }
+    }
+}
+
 pub fn liquid_glass(
     src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32),
+) -> Option<(Pixmap, i32, i32)> {
+    liquid_glass_ex(src, x, y, w, h, r, band, origin, src_at, GlassParams::default())
+}
+
+pub fn liquid_glass_ex(
+    src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32),
+    params: GlassParams,
 ) -> Option<(Pixmap, i32, i32)> {
     let (x0, y0) = (x.floor() as i32, y.floor() as i32);
     let (pw, ph) = ((x + w).ceil() as i32 - x0, (y + h).ceil() as i32 - y0);
@@ -1318,14 +1371,14 @@ pub fn liquid_glass(
             if cov > 0.0 {
                 let ny: f32 = if top { -1.0 } else { 1.0 };
                 let e = (1.0 - depth / band).max(0.0);
-                let pull = band * 0.9 * e * e;
+                let pull = band * params.refract * e * e;
                 let scy = origin.1 + py - ny * pull - src_at.1 - 0.5;
                 let fy = scy.floor();
                 let ty = scy - fy;
                 let (sy0, sy1) = ((fy as i32).clamp(0, sh - 1), (fy as i32 + 1).clamp(0, sh - 1));
                 let lit = (0.35 + 0.65 * (-ny * 0.85).max(0.0)).min(1.0);
                 let s = (1.0 - depth / (band * 0.35)).max(0.0);
-                let spec = s * s * s * lit * 150.0;
+                let spec = s * s * s * lit * params.specular;
                 let (r0, r1) = ((sy0 * sw) as usize * 4, (sy1 * sw) as usize * 4);
                 for i in ix0..ix1 {
                     let sx = (offx + i).clamp(0, sw - 1) as usize * 4;
@@ -1358,7 +1411,7 @@ pub fn liquid_glass(
             let depth = -d; // px inside the rim
             // lens: near the rim, look further in (the wallpaper is pulled toward the edge and stretched)
             let e = (1.0 - depth / band).max(0.0);
-            let pull = band * 0.9 * e * e;
+            let pull = band * params.refract * e * e;
             let (scx, scy) = (origin.0 + px - nx * pull - src_at.0 - 0.5, origin.1 + py - ny * pull - src_at.1 - 0.5);
             let (fx, fy) = (scx.floor(), scy.floor());
             let (tx, ty) = (scx - fx, scy - fy);
@@ -1371,7 +1424,7 @@ pub fn liquid_glass(
             // specular rim: light from above, a little from the left
             let lit = (0.35 + 0.65 * (-ny * 0.85 - nx * 0.15).max(0.0)).min(1.0);
             let s = (1.0 - depth / (band * 0.35)).max(0.0);
-            let spec = s * s * s * lit * 150.0;
+            let spec = s * s * s * lit * params.specular;
             let cov = (0.5 - d).clamp(0.0, 1.0); // anti-aliased edge
             let o = ((j * pw + i) * 4) as usize;
             for k in 0..3 {
@@ -1379,6 +1432,9 @@ pub fn liquid_glass(
             }
             od[o + 3] = (255.0 * cov) as u8;
         }
+    }
+    if (params.vibrancy - 1.0).abs() >= 0.01 {
+        saturate_in_place(&mut out, params.vibrancy);
     }
     Some((out, x0, y0))
 }

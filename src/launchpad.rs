@@ -474,7 +474,14 @@ const ID_CAT_ALL: u32 = 70; // "All" category chip
 const ID_CAT: u32 = 71; // 71..89: category chips
 const ID_SEARCH: u32 = 90; // the search field: a click there must not count as the background
 const ID_SETTINGS: u32 = 95; // the settings button
-const ID_DOT: u32 = 100; // 100.. the page dots
+const ID_BACKDROP: u32 = 96; // backdrop quick-adjust palette button
+const ID_BP_PANEL: u32 = 200; // panel background (absorbs clicks)
+const ID_BP_PRESET: u32 = 201; // 201..204 presets
+const ID_BP_BLUR: u32 = 210;
+const ID_BP_DIM: u32 = 211;
+const ID_BP_VIB: u32 = 212;
+const ID_BP_AURORA: u32 = 213;
+const ID_DOT: u32 = 100; // 100..199 the page dots
 
 pub struct Launchpad {
     apps: Vec<App>,
@@ -506,6 +513,12 @@ pub struct Launchpad {
     blink: std::time::Instant,
     /// when the results last changed, for their fade-in
     changed: Option<std::time::Instant>,
+    backdrop_open: bool,
+    bp_preset: String,
+    bp_blur: f32,
+    bp_dim: u8,
+    bp_vib: f32,
+    bp_aurora: bool,
 }
 
 /// Wheel units of touchpad scrolling that move one whole page.
@@ -526,6 +539,18 @@ struct Swipe {
 impl Launchpad {
     pub fn new(motion: bool) -> Launchpad {
         let mut l = Launchpad::empty(Vec::new(), motion);
+        let cfg = crate::config::Config::load();
+        l.bp_preset = cfg.launchpad_backdrop_preset.clone();
+        l.bp_blur = cfg.launchpad_blur as f32;
+        l.bp_dim = (cfg.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8;
+        l.bp_vib = cfg.launchpad_vibrancy as f32;
+        l.bp_aurora = cfg.launchpad_aurora;
+        crate::flyout::set_backdrop_cfg(crate::flyout::BackdropCfg {
+            blur: l.bp_blur,
+            dim: l.bp_dim,
+            vibrancy: l.bp_vib,
+            aurora: l.bp_aurora,
+        });
         l.pick_up();
         refresh();
         l
@@ -536,6 +561,12 @@ impl Launchpad {
             apps, cat_of: Vec::new(), cats: Vec::new(), cat: None, query: String::new(), shown: Vec::new(),
             page: 0, sel: 0, wheel: 0, pos: 0.0, swipe: None, screen: (1536.0, 864.0), last_tick: None,
             motion, focus: false, focus_t: 0.0, blink: std::time::Instant::now(), changed: None,
+            backdrop_open: false,
+            bp_preset: "aurora".into(),
+            bp_blur: 9.0,
+            bp_dim: 90,
+            bp_vib: 1.1,
+            bp_aurora: true,
         }
     }
 
@@ -800,6 +831,85 @@ impl Launchpad {
             ui.text(tx, ty, a.display_name(), 12.5, 500, white(0xF2), max);
         }
     }
+    fn save_backdrop(&self) {
+        crate::flyout::set_backdrop_cfg(crate::flyout::BackdropCfg {
+            blur: self.bp_blur,
+            dim: self.bp_dim,
+            vibrancy: self.bp_vib,
+            aurora: self.bp_aurora,
+        });
+        let mut cfg = crate::config::Config::load();
+        cfg.launchpad_backdrop_preset = self.bp_preset.clone();
+        cfg.launchpad_blur = self.bp_blur as f64;
+        cfg.launchpad_dim = self.bp_dim as f64 / 255.0;
+        cfg.launchpad_vibrancy = self.bp_vib as f64;
+        cfg.launchpad_aurora = self.bp_aurora;
+        cfg.save();
+    }
+
+    fn draw_backdrop_popover(&self, ui: &mut Ui, right_x: f32, top_y: f32) {
+        let pw = 272.0;
+        let ph = 228.0;
+        let px = (right_x - pw).max(16.0);
+        let py = top_y;
+        let zh = crate::i18n::is_zh();
+
+        let _ = ui.hit(ID_BP_PANEL, px, py, pw, ph);
+        ui.fill(px, py, pw, ph, 14.0, (24, 26, 34, 0xDC));
+        ui.outline(px, py, pw, ph, 14.0, 1.0, white(0x34));
+
+        let mut y = py + 12.0;
+        let lx = px + 14.0;
+        let iw = pw - 28.0;
+        ui.text_mid(lx, y + 7.0, if zh { "启动台背景调节" } else { "Launchpad Backdrop" }, 12.5, 600, white(0xF5), iw);
+        y += 22.0;
+
+        let presets = [
+            ("frosted", if zh { "磨砂" } else { "Frosted" }),
+            ("clear", if zh { "通透" } else { "Clear" }),
+            ("aurora", if zh { "极光" } else { "Aurora" }),
+            ("midnight", if zh { "午夜" } else { "Midnight" }),
+        ];
+        let gap = 5.0;
+        let cw = (iw - gap * 3.0) / 4.0;
+        for (i, (pr, lbl)) in presets.iter().enumerate() {
+            let cx = lx + i as f32 * (cw + gap);
+            let active = self.bp_preset == *pr;
+            let hov = ui.hit(ID_BP_PRESET + i as u32, cx, y, cw, 24.0);
+            ui.fill(cx, y, cw, 24.0, 7.0, if active { (ACCENT.0, ACCENT.1, ACCENT.2, 0xE6) } else if hov { white(0x28) } else { white(0x16) });
+            let lw = ui.text_w(lbl, 11.0, 600);
+            ui.text_mid(cx + (cw - lw) / 2.0, y + 12.0, lbl, 11.0, 600, white(0xFF), 0.0);
+        }
+        y += 34.0;
+
+        let sliders = [
+            (ID_BP_BLUR, if zh { "模糊度" } else { "Blur" }, format!("{:.0}", self.bp_blur), (self.bp_blur / 20.0).clamp(0.0, 1.0)),
+            (ID_BP_DIM, if zh { "背景暗度" } else { "Dim" }, format!("{}%", (self.bp_dim as f32 / 2.55).round() as u8), (self.bp_dim as f32 / 220.0).clamp(0.0, 1.0)),
+            (ID_BP_VIB, if zh { "鲜艳度" } else { "Vibrancy" }, format!("{:.0}%", self.bp_vib * 100.0), ((self.bp_vib - 0.5) / 1.5).clamp(0.0, 1.0)),
+        ];
+        for (id, lbl, val, norm) in sliders {
+            ui.text_mid(lx, y + 7.0, lbl, 11.5, 500, white(0xDD), iw - 44.0);
+            let vw = ui.text_w(&val, 11.0, 600);
+            ui.text_mid(lx + iw - vw, y + 7.0, &val, 11.0, 600, white(0x9E), 0.0);
+            let sy = y + 16.0;
+            let hov = ui.hit(id, lx, sy, iw, 16.0);
+            ui.fill(lx, sy + 6.0, iw, 4.0, 2.0, white(0x28));
+            ui.fill(lx, sy + 6.0, (iw * norm).max(4.0), 4.0, 2.0, (ACCENT.0, ACCENT.1, ACCENT.2, 0xFF));
+            let kx = lx + (iw * norm).clamp(6.0, iw - 6.0);
+            ui.circle(kx, sy + 8.0, if hov { 6.5 } else { 5.5 }, white(0xFF));
+            y += 38.0;
+        }
+
+        let hov_a = ui.hit(ID_BP_AURORA, lx, y, iw, 26.0);
+        if hov_a {
+            ui.fill(lx, y, iw, 26.0, 7.0, white(0x16));
+        }
+        ui.text_mid(lx + 2.0, y + 13.0, if zh { "极光灵动光效" } else { "Aurora Drift" }, 11.5, 500, white(0xE8), iw - 46.0);
+        let (tw, th) = (32.0, 18.0);
+        let (tx, ty) = (lx + iw - tw, y + 4.0);
+        ui.fill(tx, ty, tw, th, th / 2.0, if self.bp_aurora { (ACCENT.0, ACCENT.1, ACCENT.2, 0xFF) } else { white(0x32) });
+        ui.circle(if self.bp_aurora { tx + tw - 9.0 } else { tx + 9.0 }, ty + th / 2.0, 6.8, white(0xFF));
+    }
 }
 
 impl Content for Launchpad {
@@ -808,6 +918,7 @@ impl Content for Launchpad {
             || (self.pos - self.page as f32).abs() > 0.0005
             || (self.focus_t - if self.focus { 1.0 } else { 0.0 }).abs() > 0.001
             || self.changed.is_some()
+            || (self.bp_aurora && self.motion)
     }
 
     fn period_ms(&self) -> u32 {
@@ -865,6 +976,7 @@ impl Content for Launchpad {
 
     fn closing(&mut self) {
         NOTIFY.store(0, Ordering::Relaxed);
+        crate::flyout::release_backdrop_src();
         self.apps.clear();
         trim_icons();
         crate::gfx::trim_working_set();
@@ -909,10 +1021,20 @@ impl Content for Launchpad {
             }
         }
 
-        // Settings button in top right
+        // Backdrop quick-adjust palette button + Settings button in top right
         let btn_sz = 30.0;
-        let btn_x = (w - 48.0).max(sx + SEARCH_W + 20.0);
+        let btn_x = (w - 48.0).max(sx + SEARCH_W + 58.0);
         let btn_y = sy + (SEARCH_H - btn_sz) / 2.0;
+        let bp_x = btn_x - btn_sz - 10.0;
+        let hov_bp = ui.hit(ID_BACKDROP, bp_x, btn_y, btn_sz, btn_sz);
+        let bg_bp = if self.backdrop_open {
+            (ACCENT.0, ACCENT.1, ACCENT.2, 0xCC)
+        } else {
+            white(if ui.pressed == Some(ID_BACKDROP) { 0x44 } else if hov_bp { 0x2D } else { 0x1A })
+        };
+        ui.fill(bp_x, btn_y, btn_sz, btn_sz, btn_sz / 2.0, bg_bp);
+        ui.outline(bp_x, btn_y, btn_sz, btn_sz, btn_sz / 2.0, 1.0, white(if hov_bp || self.backdrop_open { 0x4F } else { 0x24 }));
+        ui.glyph(bp_x + btn_sz / 2.0, btn_y + btn_sz / 2.0, '\u{E790}', 13.0, white(if hov_bp || self.backdrop_open { 0xFF } else { 0xD0 }));
         let hov_set = ui.hit(ID_SETTINGS, btn_x, btn_y, btn_sz, btn_sz);
         let bg_set = white(if ui.pressed == Some(ID_SETTINGS) { 0x44 } else if hov_set { 0x2D } else { 0x1A });
         ui.fill(btn_x, btn_y, btn_sz, btn_sz, btn_sz / 2.0, bg_set);
@@ -961,10 +1083,57 @@ impl Content for Launchpad {
                 ui.circle(cx, dy, 4.0, white(a));
             }
         }
+        if self.backdrop_open {
+            self.draw_backdrop_popover(ui, btn_x + btn_sz, btn_y + btn_sz + 10.0);
+        }
         h
     }
 
-    fn click(&mut self, id: u32, _fx: f32) -> Cmd {
+    fn click(&mut self, id: u32, fx: f32) -> Cmd {
+        if id == ID_BACKDROP {
+            self.backdrop_open = !self.backdrop_open;
+            return Cmd::None;
+        }
+        if id == ID_BP_PANEL {
+            return Cmd::None;
+        }
+        if (ID_BP_PRESET..ID_BP_PRESET + 4).contains(&id) {
+            let pr = match id - ID_BP_PRESET {
+                0 => "frosted",
+                1 => "clear",
+                2 => "aurora",
+                _ => "midnight",
+            };
+            let mut tmp = crate::config::Config::load();
+            tmp.apply_launchpad_preset(pr);
+            self.bp_preset = tmp.launchpad_backdrop_preset.clone();
+            self.bp_blur = tmp.launchpad_blur as f32;
+            self.bp_dim = (tmp.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8;
+            self.bp_vib = tmp.launchpad_vibrancy as f32;
+            self.bp_aurora = tmp.launchpad_aurora;
+            self.save_backdrop();
+            return Cmd::None;
+        }
+        if id == ID_BP_BLUR {
+            self.bp_blur = (fx.clamp(0.0, 1.0) * 20.0).round();
+            self.save_backdrop();
+            return Cmd::None;
+        }
+        if id == ID_BP_DIM {
+            self.bp_dim = (fx.clamp(0.0, 1.0) * 220.0).round() as u8;
+            self.save_backdrop();
+            return Cmd::None;
+        }
+        if id == ID_BP_VIB {
+            self.bp_vib = ((0.5 + fx.clamp(0.0, 1.0) * 1.5) * 20.0).round() / 20.0;
+            self.save_backdrop();
+            return Cmd::None;
+        }
+        if id == ID_BP_AURORA {
+            self.bp_aurora = !self.bp_aurora;
+            self.save_backdrop();
+            return Cmd::None;
+        }
         if id == ID_SETTINGS {
             return Cmd::Settings;
         }
@@ -979,7 +1148,7 @@ impl Content for Launchpad {
             }
             return Cmd::None;
         }
-        if id >= ID_DOT {
+        if (ID_DOT..ID_BP_PANEL).contains(&id) {
             self.go((id - ID_DOT) as usize);
             return Cmd::None;
         }
@@ -1013,6 +1182,12 @@ impl Content for Launchpad {
                 }
             }
             None => Cmd::None,
+        }
+    }
+
+    fn drag(&mut self, id: u32, fx: f32) {
+        if matches!(id, ID_BP_BLUR | ID_BP_DIM | ID_BP_VIB) {
+            let _ = self.click(id, fx);
         }
     }
 

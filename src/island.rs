@@ -256,6 +256,132 @@ pub(crate) fn dominant_accent(pm: &Pixmap) -> (u8, u8, u8) {
 }
 
 /// Shared hit-rect geometry stored on the window so `WM_NCHITTEST` passes clicks outside the capsule through.
+// ---------- Default idle telemetry: CPU%, GPU%, RAM% (0% CPU when hidden/disabled)
+
+static GPU_PCT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+static GPU_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn start_gpu_watcher() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("island-gpu".into()).spawn(|| {
+            use windows::Win32::System::Performance::{
+                PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+                PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W,
+                PDH_FMT_DOUBLE,
+            };
+            let mut query: isize = 0;
+            let mut counter: isize = 0;
+            let ok = unsafe {
+                PdhOpenQueryW(None, 0, &mut query) == 0
+                    && PdhAddEnglishCounterW(
+                        query,
+                        w!("\\GPU Engine(*)\\Utilization Percentage"),
+                        0,
+                        &mut counter,
+                    ) == 0
+            };
+            if !ok {
+                if query != 0 {
+                    unsafe { let _ = PdhCloseQuery(query); }
+                }
+                return;
+            }
+            unsafe { let _ = PdhCollectQueryData(query); }
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(1500));
+                if !GPU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                unsafe {
+                    if PdhCollectQueryData(query) != 0 {
+                        continue;
+                    }
+                    let mut size: u32 = 0;
+                    let mut count: u32 = 0;
+                    let _ = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
+                    if size == 0 {
+                        GPU_PCT.store(0, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    if buf.len() < size as usize {
+                        buf.resize(size as usize, 0);
+                    }
+                    let status = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_DOUBLE,
+                        &mut size,
+                        &mut count,
+                        Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
+                    );
+                    if status == 0 {
+                        let items = std::slice::from_raw_parts(
+                            buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                            count as usize,
+                        );
+                        let mut sum = 0.0f64;
+                        for it in items {
+                            if it.FmtValue.CStatus == 0 {
+                                let v = it.FmtValue.Anonymous.doubleValue;
+                                if v.is_finite() && v > 0.0 {
+                                    sum += v;
+                                }
+                            }
+                        }
+                        let pct = sum.round().clamp(0.0, 100.0) as u8;
+                        GPU_PCT.store(pct, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn sample_cpu_pct(prev: &mut Option<(u64, u64)>) -> u8 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetSystemTimes;
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    let (mut id, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    if unsafe { GetSystemTimes(Some(&mut id), Some(&mut k), Some(&mut u)) }.is_err() {
+        return 0;
+    }
+    let (idle, total) = (ft(id), ft(k).saturating_add(ft(u)));
+    let pct = match *prev {
+        Some((pi, pt)) if total > pt => {
+            let dt = total - pt;
+            let busy = dt.saturating_sub(idle.saturating_sub(pi));
+            ((busy as f64 / dt as f64) * 100.0).round().clamp(0.0, 100.0) as u8
+        }
+        _ => 0,
+    };
+    *prev = Some((idle, total));
+    pct
+}
+
+fn sample_ram_pct() -> u8 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() {
+        m.dwMemoryLoad.min(100) as u8
+    } else {
+        0
+    }
+}
+
+fn metric_color(pct: u8) -> (u8, u8, u8) {
+    if pct >= 85 {
+        (255, 92, 92)
+    } else if pct >= 60 {
+        (255, 196, 68)
+    } else {
+        (90, 220, 140)
+    }
+}
+
 #[repr(C)]
 struct WindowHitBox {
     left: i32,
@@ -310,6 +436,11 @@ pub struct Island {
     offset_y: f32,
     drag: Option<DragState>,
     poll_ms: u32,
+    telemetry: bool,
+    cpu_pct: u8,
+    gpu_pct: Option<u8>,
+    ram_pct: u8,
+    cpu_prev: Option<(u64, u64)>,
 }
 
 struct DragState {
@@ -470,12 +601,21 @@ impl Island {
             offset_y: 0.0,
             drag: None,
             poll_ms: 0,
+            telemetry: true,
+            cpu_pct: 0,
+            gpu_pct: None,
+            ram_pct: sample_ram_pct(),
+            cpu_prev: None,
         };
         s.poll_power(false);
         s
     }
 
     pub fn start(&mut self) {
+        if self.telemetry {
+            GPU_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+            start_gpu_watcher();
+        }
         self.reposition();
         self.poll_data();
         let (tw, th) = self.target_size();
@@ -495,6 +635,19 @@ impl Island {
             let _ = KillTimer(self.hwnd, TIMER_POLL);
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+
+    pub fn set_telemetry(&mut self, on: bool) {
+        if self.telemetry == on {
+            return;
+        }
+        self.telemetry = on;
+        GPU_ACTIVE.store(on && !self.hidden, std::sync::atomic::Ordering::Relaxed);
+        if on && !self.hidden {
+            start_gpu_watcher();
+        }
+        self.sync_targets();
+        self.draw();
     }
 
     pub fn update_settings(&mut self, style: &str, menu_bar: bool, reduce_motion: bool) {
@@ -522,6 +675,7 @@ impl Island {
             return;
         }
         self.hidden = hidden;
+        GPU_ACTIVE.store(self.telemetry && !hidden, std::sync::atomic::Ordering::Relaxed);
         if hidden {
             self.expanded = false;
             self.surface = None;
@@ -931,6 +1085,20 @@ impl Island {
             }
         }
 
+        // 7. System telemetry (CPU / GPU / RAM) when enabled & visible
+        if self.telemetry && !self.hidden {
+            let cpu = sample_cpu_pct(&mut self.cpu_prev);
+            let ram = sample_ram_pct();
+            let raw_gpu = GPU_PCT.load(std::sync::atomic::Ordering::Relaxed);
+            let gpu = if raw_gpu <= 100 { Some(raw_gpu) } else { None };
+            if cpu != self.cpu_pct || ram != self.ram_pct || gpu != self.gpu_pct {
+                self.cpu_pct = cpu;
+                self.ram_pct = ram;
+                self.gpu_pct = gpu;
+                dirty = true;
+            }
+        }
+
         if dirty {
             self.draw();
         }
@@ -951,7 +1119,11 @@ impl Island {
         if self.pomo.running {
             return (196.0 + extra_w, 34.0 + extra_h);
         }
-        (172.0 + extra_w, 32.0 + extra_h)
+        if self.telemetry {
+            (244.0 + extra_w, 32.0 + extra_h)
+        } else {
+            (172.0 + extra_w, 32.0 + extra_h)
+        }
     }
 
     fn sync_targets(&mut self) {
@@ -1172,16 +1344,40 @@ impl Island {
             return;
         }
 
-        // Priority 4: Idle compact pill (clock + battery/status)
-        draw_text_mid(pm, (x + 15.0) * d, cy * d, &self.clock_text, 12.5 * d, 600, (242, 245, 250), None);
-        if let Some(pct) = self.battery_pct {
-            let col = if self.charging { (52, 211, 106) } else if pct <= 20 { (255, 85, 85) } else { (210, 215, 225) };
-            let txt = if self.charging { format!("⚡{pct}%") } else { format!("{pct}%") };
-            let tw = measure_w(&txt, 11.5 * d, 600);
-            draw_text_mid(pm, (x + w - 14.0) * d - tw, cy * d, &txt, 11.5 * d, 600, col, None);
+        // Priority 4: Idle compact pill — live CPU / GPU / RAM telemetry (or clock + battery fallback)
+        if self.telemetry {
+            let gpu_str = match self.gpu_pct {
+                Some(g) => format!("{g}%"),
+                None => "--".to_string(),
+            };
+            let gpu_col = match self.gpu_pct {
+                Some(g) => metric_color(g),
+                None => (160, 168, 180),
+            };
+            let items = [
+                ("CPU", format!("{}%", self.cpu_pct), metric_color(self.cpu_pct)),
+                ("GPU", gpu_str, gpu_col),
+                ("RAM", format!("{}%", self.ram_pct), metric_color(self.ram_pct)),
+            ];
+            let slot_w = (w - 22.0) / 3.0;
+            for (idx, (lbl, val, col)) in items.iter().enumerate() {
+                let sx = x + 11.0 + idx as f32 * slot_w;
+                fill_circle(pm, (sx + 3.5) * d, cy * d, 2.7 * d, (col.0, col.1, col.2, 235));
+                draw_text_mid(pm, (sx + 9.5) * d, cy * d, lbl, 9.8 * d, 600, (165, 174, 190), None);
+                let lw = measure_w(lbl, 9.8 * d, 600) / d;
+                draw_text_mid(pm, (sx + 12.0 + lw) * d, cy * d, val, 11.0 * d, 700, (242, 246, 252), None);
+            }
         } else {
-            let col = if !self.shelf.is_empty() { (100, 190, 255, 230) } else { (52, 211, 106, 210) };
-            fill_circle(pm, (x + w - 16.0) * d, cy * d, 3.8 * d, col);
+            draw_text_mid(pm, (x + 15.0) * d, cy * d, &self.clock_text, 12.5 * d, 600, (242, 245, 250), None);
+            if let Some(pct) = self.battery_pct {
+                let col = if self.charging { (52, 211, 106) } else if pct <= 20 { (255, 85, 85) } else { (210, 215, 225) };
+                let txt = if self.charging { format!("⚡{pct}%") } else { format!("{pct}%") };
+                let tw = measure_w(&txt, 11.5 * d, 600);
+                draw_text_mid(pm, (x + w - 14.0) * d - tw, cy * d, &txt, 11.5 * d, 600, col, None);
+            } else {
+                let col = if !self.shelf.is_empty() { (100, 190, 255, 230) } else { (52, 211, 106, 210) };
+                fill_circle(pm, (x + w - 16.0) * d, cy * d, 3.8 * d, col);
+            }
         }
     }
 

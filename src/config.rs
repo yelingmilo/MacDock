@@ -115,6 +115,32 @@ pub struct Config {
     pub dynamic_island: bool,
     /// Dynamic Island style: "pill" (floating capsule) or "notch" (flush with the top edge).
     pub island_style: String,
+    /// Show live CPU/GPU/RAM telemetry on Dynamic Island when idle
+    pub island_telemetry: bool,
+    /// Show Notification Center icon & flyout in the menu bar
+    pub notif_center: bool,
+    /// Show live network upload/download speed beside the network icon
+    pub net_speed: bool,
+    /// Show Chinese Lunar calendar date alongside the Gregorian date
+    pub show_lunar: bool,
+    /// Launchpad adjustable backdrop
+    pub launchpad_backdrop_preset: String,
+    pub launchpad_blur: f64,
+    pub launchpad_dim: f64,
+    pub launchpad_vibrancy: f64,
+    pub launchpad_aurora: bool,
+    pub launchpad_aurora_strength: f64,
+    /// Dock glassification & liveliness beautification
+    pub dock_preset: String,
+    pub dock_radius: f64,
+    pub dock_blur_passes: u32,
+    pub dock_refraction: f64,
+    pub dock_specular: f64,
+    pub dock_glass_opacity: f64,
+    pub dock_shadow_depth: f64,
+    pub dock_vibrancy: f64,
+    pub dock_bounce_power: f64,
+    pub dock_hover_glow: bool,
     /// Keys we don't know (written by a newer build) survive a save.
     extra: Map<String, Value>,
 }
@@ -270,7 +296,7 @@ impl Default for Config {
             update_check: true,
             window_fan: true,
             win_spotlight: false,
-            middle_click_screenshot: false,
+            middle_click_screenshot: true,
             seasonal: "auto".into(),
             snow: true,
             downloads_stack: false,
@@ -299,6 +325,26 @@ impl Default for Config {
             launchpad_hide_tools: true,
             dynamic_island: true,
             island_style: "pill".into(),
+            island_telemetry: true,
+            notif_center: true,
+            net_speed: true,
+            show_lunar: true,
+            launchpad_backdrop_preset: "frosted".into(),
+            launchpad_blur: 9.0,
+            launchpad_dim: 0.35,
+            launchpad_vibrancy: 1.15,
+            launchpad_aurora: true,
+            launchpad_aurora_strength: 0.28,
+            dock_preset: "liquid".into(),
+            dock_radius: 24.0,
+            dock_blur_passes: 2,
+            dock_refraction: 0.90,
+            dock_specular: 1.00,
+            dock_glass_opacity: 0.08,
+            dock_shadow_depth: 1.00,
+            dock_vibrancy: 1.10,
+            dock_bounce_power: 1.00,
+            dock_hover_glow: true,
             wallpaper_enabled: false,
             wallpaper_source: String::new(),
             wallpaper_selected: Vec::new(),
@@ -380,6 +426,12 @@ impl Config {
         b("WallpaperCustomSelection", &mut c.wallpaper_custom_selection);
         b("LaunchpadHideTools", &mut c.launchpad_hide_tools);
         b("DynamicIsland", &mut c.dynamic_island);
+        b("IslandTelemetry", &mut c.island_telemetry);
+        b("NotificationCenter", &mut c.notif_center);
+        b("NetSpeed", &mut c.net_speed);
+        b("ShowLunar", &mut c.show_lunar);
+        b("LaunchpadAurora", &mut c.launchpad_aurora);
+        b("DockHoverGlow", &mut c.dock_hover_glow);
         if let Some(s) = v.remove("WallpaperSource").and_then(|x| x.as_str().map(String::from)) {
             c.wallpaper_source = s;
         }
@@ -404,6 +456,30 @@ impl Config {
         f("AutoHideDelay", &mut c.hide_delay_ms, HIDE_DELAY_MS.0, HIDE_DELAY_MS.1);
         f("AutoHideSpeed", &mut c.hide_speed, SPEED.0, SPEED.1);
         f("DockTintStrength", &mut c.dock_tint_strength, 0.0, 1.0);
+        f("LaunchpadBlur", &mut c.launchpad_blur, 0.0, 24.0);
+        f("LaunchpadDim", &mut c.launchpad_dim, 0.0, 0.80);
+        f("LaunchpadVibrancy", &mut c.launchpad_vibrancy, 0.5, 2.0);
+        f("LaunchpadAuroraStrength", &mut c.launchpad_aurora_strength, 0.0, 0.75);
+        f("DockRadius", &mut c.dock_radius, 8.0, 36.0);
+        f("DockRefraction", &mut c.dock_refraction, 0.0, 1.5);
+        f("DockSpecular", &mut c.dock_specular, 0.0, 2.0);
+        f("DockGlassOpacity", &mut c.dock_glass_opacity, 0.0, 0.50);
+        f("DockShadowDepth", &mut c.dock_shadow_depth, 0.0, 2.0);
+        f("DockVibrancy", &mut c.dock_vibrancy, 0.5, 2.0);
+        f("DockBouncePower", &mut c.dock_bounce_power, 0.0, 1.6);
+        if let Some(n) = v.remove("DockBlurPasses").and_then(|x| x.as_u64()) {
+            c.dock_blur_passes = (n as u32).clamp(0, 6);
+        }
+        if let Some(s) = v.remove("LaunchpadStylePreset").and_then(|x| x.as_str().map(String::from)) {
+            if ["frosted", "clear", "aurora", "midnight", "custom"].contains(&s.as_str()) {
+                c.launchpad_backdrop_preset = s;
+            }
+        }
+        if let Some(s) = v.remove("DockStylePreset").and_then(|x| x.as_str().map(String::from)) {
+            if ["liquid", "frosted_dark", "aurora", "amber", "ice", "custom"].contains(&s.as_str()) {
+                c.dock_preset = s;
+            }
+        }
         if let Some(Value::String(face)) = v.remove("InterfaceFont") {
             c.interface_font = face;
         }
@@ -537,7 +613,126 @@ impl Config {
         m.insert("LaunchTransition".into(), json!(self.launch_transition));
         m.insert("MiddleClickScreenshot".into(), json!(self.middle_click_screenshot));
         m.insert("HideDesktopIcons".into(), json!(self.hide_desktop_icons));
+        m.insert("IslandTelemetry".into(), json!(self.island_telemetry));
+        m.insert("NotificationCenter".into(), json!(self.notif_center));
+        m.insert("NetSpeed".into(), json!(self.net_speed));
+        m.insert("ShowLunar".into(), json!(self.show_lunar));
+        m.insert("LaunchpadStylePreset".into(), json!(self.launchpad_backdrop_preset));
+        m.insert("LaunchpadBlur".into(), json!(self.launchpad_blur));
+        m.insert("LaunchpadDim".into(), json!(self.launchpad_dim));
+        m.insert("LaunchpadVibrancy".into(), json!(self.launchpad_vibrancy));
+        m.insert("LaunchpadAurora".into(), json!(self.launchpad_aurora));
+        m.insert("LaunchpadAuroraStrength".into(), json!(self.launchpad_aurora_strength));
+        m.insert("DockStylePreset".into(), json!(self.dock_preset));
+        m.insert("DockRadius".into(), json!(self.dock_radius));
+        m.insert("DockBlurPasses".into(), json!(self.dock_blur_passes));
+        m.insert("DockRefraction".into(), json!(self.dock_refraction));
+        m.insert("DockSpecular".into(), json!(self.dock_specular));
+        m.insert("DockGlassOpacity".into(), json!(self.dock_glass_opacity));
+        m.insert("DockShadowDepth".into(), json!(self.dock_shadow_depth));
+        m.insert("DockVibrancy".into(), json!(self.dock_vibrancy));
+        m.insert("DockBouncePower".into(), json!(self.dock_bounce_power));
+        m.insert("DockHoverGlow".into(), json!(self.dock_hover_glow));
         Value::Object(m)
+    }
+
+    pub fn apply_dock_preset(&mut self, preset: &str) {
+        self.dock_preset = preset.into();
+        match preset {
+            "liquid" => {
+                self.dock_tint = "none".into();
+                self.dock_tint_strength = 0.0;
+                self.dock_blur_passes = 1;
+                self.dock_refraction = 1.05;
+                self.dock_specular = 1.25;
+                self.dock_glass_opacity = 0.06;
+                self.dock_radius = 24.0;
+                self.dock_vibrancy = 1.15;
+                self.dock_shadow_depth = 1.0;
+            }
+            "frosted_dark" => {
+                self.dock_tint = "dark".into();
+                self.dock_tint_strength = 0.48;
+                self.dock_blur_passes = 4;
+                self.dock_refraction = 0.55;
+                self.dock_specular = 0.75;
+                self.dock_glass_opacity = 0.08;
+                self.dock_radius = 20.0;
+                self.dock_vibrancy = 1.05;
+                self.dock_shadow_depth = 1.3;
+            }
+            "aurora" => {
+                self.dock_tint = "color".into();
+                self.dock_tint_color = "blue".into();
+                self.dock_tint_strength = 0.24;
+                self.dock_blur_passes = 3;
+                self.dock_refraction = 0.95;
+                self.dock_specular = 1.35;
+                self.dock_glass_opacity = 0.10;
+                self.dock_radius = 26.0;
+                self.dock_vibrancy = 1.55;
+                self.dock_shadow_depth = 1.1;
+            }
+            "amber" => {
+                self.dock_tint = "color".into();
+                self.dock_tint_color = "orange".into();
+                self.dock_tint_strength = 0.20;
+                self.dock_blur_passes = 2;
+                self.dock_refraction = 0.85;
+                self.dock_specular = 1.15;
+                self.dock_glass_opacity = 0.12;
+                self.dock_radius = 22.0;
+                self.dock_vibrancy = 1.30;
+                self.dock_shadow_depth = 1.0;
+            }
+            "ice" => {
+                self.dock_tint = "light".into();
+                self.dock_tint_strength = 0.36;
+                self.dock_blur_passes = 3;
+                self.dock_refraction = 0.90;
+                self.dock_specular = 1.35;
+                self.dock_glass_opacity = 0.14;
+                self.dock_radius = 26.0;
+                self.dock_vibrancy = 1.25;
+                self.dock_shadow_depth = 0.85;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn apply_launchpad_preset(&mut self, preset: &str) {
+        self.launchpad_backdrop_preset = preset.into();
+        match preset {
+            "frosted" => {
+                self.launchpad_blur = 9.0;
+                self.launchpad_dim = 0.35;
+                self.launchpad_vibrancy = 1.15;
+                self.launchpad_aurora = false;
+                self.launchpad_aurora_strength = 0.25;
+            }
+            "clear" => {
+                self.launchpad_blur = 3.0;
+                self.launchpad_dim = 0.18;
+                self.launchpad_vibrancy = 1.25;
+                self.launchpad_aurora = false;
+                self.launchpad_aurora_strength = 0.15;
+            }
+            "aurora" => {
+                self.launchpad_blur = 12.0;
+                self.launchpad_dim = 0.32;
+                self.launchpad_vibrancy = 1.45;
+                self.launchpad_aurora = true;
+                self.launchpad_aurora_strength = 0.42;
+            }
+            "midnight" => {
+                self.launchpad_blur = 16.0;
+                self.launchpad_dim = 0.58;
+                self.launchpad_vibrancy = 1.10;
+                self.launchpad_aurora = true;
+                self.launchpad_aurora_strength = 0.22;
+            }
+            _ => {}
+        }
     }
 
     pub fn save(&self) {

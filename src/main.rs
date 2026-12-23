@@ -20,11 +20,14 @@ mod spotlight;
 mod claude_oauth;
 mod fly_ai;
 mod fly_battery;
+mod fly_beautify;
 mod fly_cal;
 mod fly_cc;
+mod fly_notif;
 mod fly_settings;
 mod fly_tray;
 mod launchpad;
+mod lunar;
 mod fly_wifi;
 mod flyout;
 mod genie;
@@ -84,6 +87,7 @@ pub enum Ev {
     Spotlight,
     Screenshot,
     Island(island::IslandEv),
+    BeautifyCfg(Box<config::Config>),
 }
 
 thread_local! {
@@ -104,6 +108,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::Spotlight => 9,
         Ev::Screenshot => 11,
         Ev::Island(_) => 10,
+        Ev::BeautifyCfg(_) => 12,
     }
 }
 
@@ -210,6 +215,7 @@ impl App {
         match a {
             Act::Quit => return false,
             Act::OpenSettings => self.open_settings(),
+            Act::OpenBeautify => self.open_beautify(),
             Act::OpenLaunchpad => self.open_launchpad(),
             Act::Fullscreen => self.update_fullscreen(),
             Act::Minimize { fg, wins } => {
@@ -287,10 +293,16 @@ impl App {
     }
 
     fn close_flyout(&mut self) {
+        let was_notif = self.fly.as_ref().is_some_and(|f| f.kind == menubar::Extra::Notifications);
         if let Some(mut f) = self.fly.take() {
             f.close();
         }
-        self.for_each_bar(|b| b.set_open_extra(None));
+        self.for_each_bar(|b| {
+            b.set_open_extra(None);
+            if was_notif {
+                b.refresh_notif_badge();
+            }
+        });
         self.fly_bar = None;
     }
 
@@ -309,6 +321,7 @@ impl App {
             menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new()),
             menubar::Extra::Ai => Box::new(fly_ai::AiFly::new()),
             menubar::Extra::Calendar => Box::new(fly_cal::CalFly::new()),
+            menubar::Extra::Notifications => Box::new(fly_notif::NotifFly::new()),
             menubar::Extra::Settings => return self.open_settings(),
             menubar::Extra::Launchpad => self.all_apps(),
             menubar::Extra::Spotlight => Box::new(spotlight::Spotlight::new(!self.dock.config().reduce_motion)),
@@ -432,6 +445,24 @@ impl App {
         let content = Box::new(fly_widgets::EditWidgets::new(sel));
         self.win = Some(flyout::Flyout::open(menubar::Extra::Settings, content, 0, top, dpi));
         self.win_widgets = true;
+    }
+
+    /// Dock Beautification popover (Glass / Lively), in the window slot.
+    fn open_beautify(&mut self) {
+        if let Some(mut w) = self.win.take() {
+            w.close();
+        }
+        self.close_flyout();
+        let (top, dpi) = match self.bar.as_ref() {
+            Some(b) => (b.bottom_px() + (40.0 * b.dpi()) as i32, b.dpi()),
+            None => ((80.0 * self.dock.dpi) as i32, self.dock.dpi),
+        };
+        let cfg = self.dock.config().clone();
+        let content = Box::new(fly_beautify::BeautifyFly::new(cfg, |new_cfg| {
+            push(Ev::BeautifyCfg(Box::new(new_cfg)));
+        }));
+        self.win = Some(flyout::Flyout::open(menubar::Extra::Settings, content, 0, top, dpi));
+        self.win_widgets = false;
     }
 
     /// Spotlight from Alt+Space or the menu bar's magnifier (works without the menu bar too).
@@ -859,7 +890,14 @@ impl App {
             }
             Ev::Settings(ch) => return self.on_settings(ch),
             Ev::Spotlight => self.open_spotlight(),
-            Ev::Screenshot => shell::launch("ms-screenclip:"),
+            Ev::Screenshot => screenshot::start_capture(),
+            Ev::BeautifyCfg(cfg) => {
+                let c = *cfg;
+                self.dock.mirror_config(&c, false);
+                for d in &mut self.secondary {
+                    d.mirror_config(&c, false);
+                }
+            }
             Ev::Genie(ge) => {
                 if let Some(g) = self.genie.as_mut() {
                     g.handle(ge);
@@ -1167,10 +1205,19 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let mut b = menubar::MenuBar::new(menubar::create_window(), cfg.tray_icons, cfg.ai_usage, cfg.battery_percent);
         b.set_solid_option(cfg.menu_bar_solid);
         b.set_reduce_motion(cfg.reduce_motion);
+        b.set_extras_config(cfg.notif_center, cfg.net_speed, cfg.show_lunar);
         b
     });
     let island = cfg.dynamic_island.then(|| {
-        island::Island::new(island::create_window(), cfg.island_style.clone(), cfg.menu_bar && !cfg.menu_bar_auto_hide, cfg.reduce_motion)
+        let mut isl = island::Island::new(island::create_window(), cfg.island_style.clone(), cfg.menu_bar && !cfg.menu_bar_auto_hide, cfg.reduce_motion);
+        isl.set_telemetry(cfg.island_telemetry);
+        isl
+    });
+    flyout::set_backdrop_cfg(flyout::BackdropCfg {
+        blur: cfg.launchpad_blur as f32,
+        dim: (cfg.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8,
+        vibrancy: cfg.launchpad_vibrancy as f32,
+        aurora: cfg.launchpad_aurora,
     });
     if cfg.menu_bar && cfg.ai_usage {
         ai_usage::start(cfg.claude_limit_5h, cfg.claude_usage_oauth, || {});

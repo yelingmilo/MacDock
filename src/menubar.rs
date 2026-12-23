@@ -97,6 +97,7 @@ pub enum Extra {
     Settings,
     Launchpad,
     Spotlight,
+    Notifications,
 }
 
 impl Extra {
@@ -119,10 +120,12 @@ enum Item {
     Chevron,
     Ai,
     Battery,
+    NetSpeed,
     Net,
     Apps,
     Search,
     Cc,
+    Notif,
     Clock,
     Desktop,
 }
@@ -218,6 +221,115 @@ fn read_net() -> Net {
 /// thread (measured 27 Nov 2026), which held up a dock frame every 5 s; here they hold up nothing.
 static NET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
+
+// ---------- Live network throughput (64-bit GetIfTable2, 0 external crates)
+
+static NET_RX_BPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NET_TX_BPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NET_SPEED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[repr(C)]
+struct MibIfRow2 {
+    interface_luid: u64,
+    interface_index: u32,
+    interface_guid: [u8; 16],
+    alias: [u16; 257],
+    description: [u16; 257],
+    physical_address_length: u32,
+    physical_address: [u8; 32],
+    permanent_physical_address: [u8; 32],
+    mtu: u32,
+    if_type: u32,
+    tunnel_type: u32,
+    media_type: u32,
+    physical_medium_type: u32,
+    access_type: u32,
+    direction_type: u32,
+    flags: u8,
+    oper_status: u32,
+    admin_status: u32,
+    media_connect_state: u32,
+    network_guid: [u8; 16],
+    connection_type: u32,
+    transmit_link_speed: u64,
+    receive_link_speed: u64,
+    in_octets: u64,
+    in_ucast_pkts: u64,
+    in_nucast_pkts: u64,
+    in_discards: u64,
+    in_errors: u64,
+    in_unknown_protos: u64,
+    in_ucast_octets: u64,
+    in_multicast_octets: u64,
+    in_broadcast_octets: u64,
+    out_octets: u64,
+    out_ucast_pkts: u64,
+    out_nucast_pkts: u64,
+    out_discards: u64,
+    out_errors: u64,
+    out_ucast_octets: u64,
+    out_multicast_octets: u64,
+    out_broadcast_octets: u64,
+    out_qlen: u64,
+}
+
+#[repr(C)]
+struct MibIfTable2 {
+    num_entries: u32,
+    _pad: u32,
+    table: [MibIfRow2; 1],
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetIfTable2(table: *mut *mut MibIfTable2) -> u32;
+    fn FreeMibTable(memory: *mut std::ffi::c_void);
+}
+
+fn read_net_octets() -> Option<(u64, u64)> {
+    unsafe {
+        let mut ptr: *mut MibIfTable2 = std::ptr::null_mut();
+        if GetIfTable2(&mut ptr) != 0 || ptr.is_null() {
+            return None;
+        }
+        let n = (*ptr).num_entries as usize;
+        let rows = std::slice::from_raw_parts((*ptr).table.as_ptr(), n);
+        let (mut rx, mut tx) = (0u64, 0u64);
+        for r in rows {
+            if r.if_type == 24 || r.oper_status != 1 || (r.flags & 0x02) != 0 || r.tunnel_type != 0 {
+                continue;
+            }
+            if (r.flags & 0x01) == 0 && (r.flags & 0x04) == 0 {
+                continue;
+            }
+            rx = rx.saturating_add(r.in_octets);
+            tx = tx.saturating_add(r.out_octets);
+        }
+        FreeMibTable(ptr as *mut std::ffi::c_void);
+        Some((rx, tx))
+    }
+}
+
+fn fmt_speed(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let v = bps as f64;
+    if v < KB {
+        format!("{bps}B/s")
+    } else if v < 10.0 * KB {
+        format!("{:.1}K", v / KB)
+    } else if v < MB {
+        format!("{:.0}K", v / KB)
+    } else if v < 10.0 * MB {
+        format!("{:.1}M", v / MB)
+    } else if v < GB {
+        format!("{:.0}M", v / MB)
+    } else {
+        format!("{:.1}G", v / GB)
+    }
+}
+
 fn watch_net() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -225,16 +337,37 @@ fn watch_net() {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
+            let mut tick_count: u32 = 0;
+            let mut prev_octets: Option<(u64, u64, Instant)> = None;
             loop {
-                let c = match read_net() {
-                    Net::Wifi(b) => b.min(3),
-                    Net::Wired => 4,
-                    Net::Off => 5,
-                    Net::WifiLimited => 6,
-                    Net::WiredLimited => 7,
-                };
-                NET.store(c, std::sync::atomic::Ordering::Relaxed);
-                std::thread::sleep(Duration::from_secs(5));
+                if tick_count % 5 == 0 {
+                    let c = match read_net() {
+                        Net::Wifi(b) => b.min(3),
+                        Net::Wired => 4,
+                        Net::Off => 5,
+                        Net::WifiLimited => 6,
+                        Net::WiredLimited => 7,
+                    };
+                    NET.store(c, std::sync::atomic::Ordering::Relaxed);
+                }
+                if NET_SPEED_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if let Some((rx, tx)) = read_net_octets() {
+                        if let Some((prx, ptx, pt)) = prev_octets {
+                            let dt = now.duration_since(pt).as_secs_f64();
+                            if dt >= 0.3 && dt <= 10.0 && rx >= prx && tx >= ptx {
+                                NET_RX_BPS.store(((rx - prx) as f64 / dt) as u64, std::sync::atomic::Ordering::Relaxed);
+                                NET_TX_BPS.store(((tx - ptx) as f64 / dt) as u64, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                NET_RX_BPS.store(0, std::sync::atomic::Ordering::Relaxed);
+                                NET_TX_BPS.store(0, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        prev_octets = Some((rx, tx, now));
+                    }
+                }
+                tick_count = tick_count.wrapping_add(1);
+                std::thread::sleep(Duration::from_secs(1));
             }
         });
     });
@@ -252,13 +385,23 @@ fn net_now() -> Option<Net> {
     }
 }
 
-fn clock_text() -> String {
+fn clock_text(show_lunar: bool) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let t = unsafe { GetLocalTime() };
+    let lunar = if show_lunar { crate::lunar::today_short() } else { String::new() };
     if crate::i18n::lang() == crate::i18n::Lang::ZhCn {
         let day = ["日", "一", "二", "三", "四", "五", "六"][t.wDayOfWeek as usize % 7];
+        if !lunar.is_empty() {
+            return format!("{}月{}日 {lunar} 周{day}  {}", t.wMonth, t.wDay, crate::i18n::hm(t.wHour, t.wMinute));
+        }
         return format!("{}月{}日 周{day}   {}", t.wMonth, t.wDay, crate::i18n::hm(t.wHour, t.wMinute));
+    }
+    if !lunar.is_empty() {
+        return format!(
+            "{} {} {} · {lunar}  {}",
+            DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12], crate::i18n::hm(t.wHour, t.wMinute)
+        );
     }
     format!(
         "{} {} {}   {}",
@@ -541,6 +684,13 @@ pub struct MenuBar {
     auto_hide_opt: bool,  // Settings: auto-hide the menu bar until cursor touches top edge
     edge_hidden: bool,    // currently hidden by auto_hide_opt
     last_top: Instant,
+    notif_center: bool,
+    net_speed: bool,
+    show_lunar: bool,
+    net_rx: u64,
+    net_tx: u64,
+    notif_unread: usize,
+    notif_tick: u32,
 }
 
 /// What the main bar has already sampled: the other monitors' bars draw this instead of asking Windows (and the
@@ -561,6 +711,12 @@ pub struct BarState {
     ai: bool,
     battery_pct: bool,
     target: HWND,
+    notif_center: bool,
+    net_speed: bool,
+    show_lunar: bool,
+    net_rx: u64,
+    net_tx: u64,
+    notif_unread: usize,
 }
 
 impl MenuBar {
@@ -589,10 +745,12 @@ impl MenuBar {
             appbar: false, hidden: false, tray: false, battery_pct: false,
             ai: false, ai_gen: u64::MAX, ai_label: String::new(), ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), hover: None, open: None, target: HWND::default(),
-            app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), update: false, battery: None, net: Net::Off,
+            app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(true), update: false, battery: None, net: Net::Off,
             tracking: false, dirty: true, auto_hide_dock: false,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
             auto_hide_opt: false, edge_hidden: false, last_top: Instant::now(),
+            notif_center: true, net_speed: true, show_lunar: true,
+            net_rx: 0, net_tx: 0, notif_unread: 0, notif_tick: 0,
         }
     }
 
@@ -783,7 +941,7 @@ impl MenuBar {
 
     /// Clock every second; battery too; the network every 5 s.
     fn tick(&mut self) {
-        let c = clock_text();
+        let c = clock_text(self.show_lunar);
         if c != self.clock {
             self.clock = c;
             self.dirty = true;
@@ -804,6 +962,25 @@ impl MenuBar {
         if let Some(n) = net_now().filter(|n| *n != self.net) {
             self.net = n;
             self.dirty = true;
+        }
+        if self.net_speed {
+            let rx = NET_RX_BPS.load(std::sync::atomic::Ordering::Relaxed);
+            let tx = NET_TX_BPS.load(std::sync::atomic::Ordering::Relaxed);
+            if rx != self.net_rx || tx != self.net_tx {
+                self.net_rx = rx;
+                self.net_tx = tx;
+                self.dirty = true;
+            }
+        }
+        if self.notif_center {
+            if self.notif_tick % 5 == 0 {
+                let u = crate::badges::unread_notifications();
+                if u != self.notif_unread {
+                    self.notif_unread = u;
+                    self.dirty = true;
+                }
+            }
+            self.notif_tick = self.notif_tick.wrapping_add(1);
         }
     }
 
@@ -1042,11 +1219,45 @@ impl MenuBar {
         self.render();
     }
 
+    pub fn set_extras_config(&mut self, notif_center: bool, net_speed: bool, show_lunar: bool) {
+        let mut dirty = false;
+        if self.notif_center != notif_center {
+            self.notif_center = notif_center;
+            dirty = true;
+        }
+        if self.net_speed != net_speed {
+            self.net_speed = net_speed;
+            NET_SPEED_ON.store(net_speed, std::sync::atomic::Ordering::Relaxed);
+            dirty = true;
+        }
+        if self.show_lunar != show_lunar {
+            self.show_lunar = show_lunar;
+            self.clock = clock_text(show_lunar);
+            dirty = true;
+        }
+        if dirty {
+            self.dirty = true;
+            self.render();
+        }
+    }
+
+    pub fn refresh_notif_badge(&mut self) {
+        if !self.notif_center {
+            return;
+        }
+        let u = crate::badges::unread_notifications();
+        if u != self.notif_unread {
+            self.notif_unread = u;
+            self.dirty = true;
+            self.render();
+        }
+    }
+
     /// The extra under this item has closed (or opened): keep its button lit while it is up.
     pub fn set_open_extra(&mut self, e: Option<Extra>) {
         let want = e.and_then(|e| {
             self.slots.iter().position(|s| {
-                matches!((s.item, e), (Item::Chevron, Extra::Tray) | (Item::Ai, Extra::Ai) | (Item::Battery, Extra::Battery) | (Item::Net, Extra::Wifi) | (Item::Cc, Extra::ControlCenter) | (Item::Clock, Extra::Calendar) | (Item::Apps, Extra::Launchpad) | (Item::Search, Extra::Spotlight))
+                matches!((s.item, e), (Item::Chevron, Extra::Tray) | (Item::Ai, Extra::Ai) | (Item::Battery, Extra::Battery) | (Item::Net, Extra::Wifi) | (Item::Cc, Extra::ControlCenter) | (Item::Clock, Extra::Calendar) | (Item::Apps, Extra::Launchpad) | (Item::Search, Extra::Spotlight) | (Item::Notif, Extra::Notifications))
             })
         });
         if want != self.open {
@@ -1068,6 +1279,7 @@ impl MenuBar {
             Extra::Settings => Item::Logo,
             Extra::Launchpad => Item::Apps,
             Extra::Spotlight => Item::Search,
+            Extra::Notifications => Item::Notif,
         };
         self.slots.iter().find(|s| s.item == item).map(|s| (self.px(s.x), self.px(s.x + s.w)))
     }
@@ -1150,6 +1362,12 @@ impl MenuBar {
             ai: self.ai,
             battery_pct: self.battery_pct,
             target: self.target,
+            notif_center: self.notif_center,
+            net_speed: self.net_speed,
+            show_lunar: self.show_lunar,
+            net_rx: self.net_rx,
+            net_tx: self.net_tx,
+            notif_unread: self.notif_unread,
         }
     }
 
@@ -1208,6 +1426,11 @@ impl MenuBar {
             self.battery_pct = s.battery_pct;
             dirty = true;
         }
+        if self.notif_center != s.notif_center { self.notif_center = s.notif_center; dirty = true; }
+        if self.net_speed != s.net_speed { self.net_speed = s.net_speed; dirty = true; }
+        if self.show_lunar != s.show_lunar { self.show_lunar = s.show_lunar; dirty = true; }
+        if self.net_rx != s.net_rx || self.net_tx != s.net_tx { self.net_rx = s.net_rx; self.net_tx = s.net_tx; dirty = true; }
+        if self.notif_unread != s.notif_unread { self.notif_unread = s.notif_unread; dirty = true; }
         self.target = s.target;
         if dirty {
             self.dirty = true;
@@ -1228,10 +1451,11 @@ impl MenuBar {
             Item::Chevron => return Some(BarAct::Flyout(Extra::Tray, l, r)),
             Item::Ai => return Some(BarAct::Flyout(Extra::Ai, l, r)),
             Item::Battery => return Some(BarAct::Flyout(Extra::Battery, l, r)),
-            Item::Net => return Some(BarAct::Flyout(Extra::Wifi, l, r)),
+            Item::Net | Item::NetSpeed => return Some(BarAct::Flyout(Extra::Wifi, l, r)),
             Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, l, r)),
             Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, l, r)),
             Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, l, r)),
+            Item::Notif => return Some(BarAct::Flyout(Extra::Notifications, l, r)),
             Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, l, r)),
             Item::Desktop => {
                 hide_tip();
@@ -1557,10 +1781,12 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                 let t = self.battery_text();
                 if t.is_empty() { 26.0 } else { self.text_w(&t, self.font(400)) + 6.0 + 26.0 }
             }
+            Item::NetSpeed => 52.0,
             Item::Net => if matches!(self.net, Net::WifiLimited | Net::WiredLimited) { 17.0 + NET_BANG } else { 17.0 },
             Item::Search => self.text_w("\u{E721}", self.glyph_font(GLYPH_PX)),
             Item::Apps => self.text_w("\u{F0E2}", self.glyph_font(GLYPH_PX)),
             Item::Cc => 17.0,
+            Item::Notif => 15.0,
             Item::Clock => self.text_w(&self.clock, self.font(400)),
             Item::Desktop => 17.0,
         }
@@ -1584,7 +1810,14 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
         if self.battery.is_some() {
             right.push(Item::Battery);
         }
-        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock, Item::Desktop]);
+        if self.net_speed {
+            right.push(Item::NetSpeed);
+        }
+        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc]);
+        if self.notif_center {
+            right.push(Item::Notif);
+        }
+        right.extend([Item::Clock, Item::Desktop]);
         let mut x = self.screen_w - SIDE;
         for it in right.into_iter().rev() {
             let w = self.content_w(it) + PAD_X * 2.0;
@@ -1667,6 +1900,13 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                         draw_battery(&mut content, gx, mid - 6.25 * dpi + 1.0 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
                     }
                 }
+                Item::NetSpeed => {
+                    let up = format!("↑{}", fmt_speed(self.net_tx));
+                    let dn = format!("↓{}", fmt_speed(self.net_rx));
+                    let sf = Font { face: gfx::ui_face(), px: (8.5 * self.dpi).round().max(8.0) as i32, weight: 600 };
+                    self.draw_text(&mut content, &up, sf, cx, mid - 4.8 * dpi);
+                    self.draw_text(&mut content, &dn, sf, cx, mid + 5.2 * dpi);
+                }
                 Item::Net => match self.net {
                     Net::Wired => self.draw_text(&mut content, "\u{E839}", self.glyph_font(GLYPH_PX), cx, mid),
                     Net::Wifi(b) => draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, b, false),
@@ -1683,6 +1923,17 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                 Item::Search => self.draw_text(&mut content, "\u{E721}", self.glyph_font(GLYPH_PX), cx, mid),
                 Item::Apps => self.draw_text(&mut content, "\u{F0E2}", self.glyph_font(GLYPH_PX), cx, mid),
                 Item::Cc => draw_cc(&mut content, cx, mid, dpi),
+                Item::Notif => {
+                    self.draw_text(&mut content, "\u{EA8F}", self.glyph_font(GLYPH_PX), cx, mid);
+                    if self.notif_unread > 0 {
+                        if let Some(p) = tiny_skia::PathBuilder::from_circle(cx + 12.0 * dpi, mid - 5.5 * dpi, 3.0 * dpi) {
+                            let mut paint = Paint::default();
+                            paint.set_color_rgba8(0x45, 0x3B, 0xFF, 0xFF);
+                            paint.anti_alias = true;
+                            content.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                }
                 Item::Clock => self.draw_text(&mut content, &self.clock, self.font(400), cx, mid),
                 Item::Desktop => draw_show_desktop(&mut content, cx, mid, dpi),
             }
