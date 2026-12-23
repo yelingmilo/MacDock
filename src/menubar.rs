@@ -1778,10 +1778,11 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
             Item::Chevron => self.text_w("\u{E70E}", self.glyph_font(11.0)),
             Item::Ai => 14.0 + if self.ai_label.is_empty() { 0.0 } else { 5.0 + self.text_w(&self.ai_label, self.font(400)) },
             Item::Battery => {
-                let t = self.battery_text();
-                if t.is_empty() { 26.0 } else { self.text_w(&t, self.font(400)) + 6.0 + 26.0 }
+                let show_pct = !self.battery_text().is_empty();
+                let plugged = self.battery.is_some_and(|(_, ac, _)| ac);
+                if show_pct && plugged { 34.0 } else { 28.0 }
             }
-            Item::NetSpeed => 52.0,
+            Item::NetSpeed => 44.0,
             Item::Net => if matches!(self.net, Net::WifiLimited | Net::WiredLimited) { 17.0 + NET_BANG } else { 17.0 },
             Item::Search => self.text_w("\u{E721}", self.glyph_font(GLYPH_PX)),
             Item::Apps => self.text_w("\u{F0E2}", self.glyph_font(GLYPH_PX)),
@@ -1820,7 +1821,12 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
         right.extend([Item::Clock, Item::Desktop]);
         let mut x = self.screen_w - SIDE;
         for it in right.into_iter().rev() {
-            let w = self.content_w(it) + PAD_X * 2.0;
+            let pad = if it == Item::NetSpeed { 2.0 } else { PAD_X };
+            let w = self.content_w(it) + pad * 2.0;
+            if it == Item::NetSpeed {
+                // Hug right up against the network icon for a cohesive cluster
+                x += PAD_X - 2.0;
+            }
             x -= w + GAP;
             slots.push(Slot { item: it, x, w });
             x -= GAP;
@@ -1893,19 +1899,31 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
                     }
                 }
                 Item::Battery => {
-                    let t = self.battery_text();
-                    self.draw_text(&mut content, &t, self.font(400), cx, mid);
-                    let gx = if t.is_empty() { cx } else { cx + (self.text_w(&t, self.font(400)) as f32 + 6.0) * dpi };
+                    let show_pct = !self.battery_text().is_empty();
                     if let Some((pct, ac, charging)) = self.battery {
-                        draw_battery(&mut content, gx, mid - 6.25 * dpi + 1.0 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
+                        draw_battery_inner(
+                            &mut content,
+                            cx,
+                            mid - 6.5 * dpi + 0.5 * dpi,
+                            28.0 * dpi,
+                            13.0 * dpi,
+                            dpi,
+                            pct,
+                            ac,
+                            charging,
+                            show_pct,
+                        );
                     }
                 }
                 Item::NetSpeed => {
                     let up = format!("↑{}", fmt_speed(self.net_tx));
                     let dn = format!("↓{}", fmt_speed(self.net_rx));
                     let sf = Font { face: gfx::ui_face(), px: (8.5 * self.dpi).round().max(8.0) as i32, weight: 600 };
-                    self.draw_text(&mut content, &up, sf, cx, mid - 4.8 * dpi);
-                    self.draw_text(&mut content, &dn, sf, cx, mid + 5.2 * dpi);
+                    let right_edge = (s.x + s.w - 2.0) as f32 * dpi;
+                    let uw = gfx::smooth_text_width(&up, sf) as f32;
+                    let dw = gfx::smooth_text_width(&dn, sf) as f32;
+                    self.draw_text(&mut content, &up, sf, (right_edge - uw).max(s.x as f32 * dpi), mid - 4.8 * dpi);
+                    self.draw_text(&mut content, &dn, sf, (right_edge - dw).max(s.x as f32 * dpi), mid + 5.2 * dpi);
                 }
                 Item::Net => match self.net {
                     Net::Wired => self.draw_text(&mut content, "\u{E839}", self.glyph_font(GLYPH_PX), cx, mid),
@@ -2199,6 +2217,140 @@ fn draw_ai_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, dpi: f32, pct: Option
 }
 
 /// macOS battery: outline, fill by charge, terminal nub, bolt while plugged in.
+/// Compact macOS/iOS-style battery pill with percentage digits rendered cleanly inside the battery body.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_battery_inner(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    dpi: f32,
+    pct: u8,
+    plugged: bool,
+    charging: bool,
+    show_pct: bool,
+) {
+    if !show_pct {
+        draw_battery(pm, x, y, w, h, pct, plugged, charging);
+        return;
+    }
+    let bw = (w.ceil() as u32 + 2).max(4);
+    let bh = (h.ceil() as u32 + 2).max(4);
+    let Some(mut tmp) = Pixmap::new(bw, bh) else {
+        draw_battery(pm, x, y, w, h, pct, plugged, charging);
+        return;
+    };
+    let nub_w = (w * 0.065).max(1.5);
+    let body_w = w - nub_w - w * 0.03;
+    let stroke = (h * 0.085).max(1.0);
+    let r = h * 0.30;
+
+    // Outer border & terminal nub
+    if let Some(p) = gfx::rrect(stroke / 2.0, stroke / 2.0, body_w - stroke, h - stroke, r) {
+        tmp.stroke_path(&p, &white(0xA6), &Stroke { width: stroke, ..Default::default() }, Transform::identity(), None);
+    }
+    let nub_h = h * 0.36;
+    if let Some(p) = gfx::rrect(w - nub_w, (h - nub_h) / 2.0, nub_w, nub_h, nub_w / 2.0) {
+        tmp.fill_path(&p, &white(0xA6), FillRule::Winding, Transform::identity(), None);
+    }
+
+    let inset = stroke + (h * 0.07).max(0.8);
+    let (iw, ih) = (body_w - 2.0 * inset, h - 2.0 * inset);
+    let ir = (r - inset + stroke / 2.0).max(0.8);
+
+    // Subtle track inside empty portion
+    if let Some(p) = gfx::rrect(inset, inset, iw, ih, ir) {
+        tmp.fill_path(&p, &white(0x36), FillRule::Winding, Transform::identity(), None);
+    }
+
+    // Charge fill bar
+    let fill_w = (iw * pct as f32 / 100.0).max(if pct > 0 { ih * 0.45 } else { 0.0 });
+    let colored = charging || (pct <= 20 && !plugged);
+    let (cr, cg, cb, ca) = if charging {
+        (0x34u8, 0xC7u8, 0x59u8, 0xF0u8)
+    } else if pct <= 10 && !plugged {
+        (0xFF, 0x45, 0x3A, 0xF0)
+    } else if pct <= 20 && !plugged {
+        (0xFF, 0x9F, 0x0A, 0xF0)
+    } else {
+        (255, 255, 255, 0xE6)
+    };
+    if fill_w > 0.0 {
+        if let Some(p) = gfx::rrect(inset, inset, fill_w, ih, ir) {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(cb, cg, cr, ca);
+            paint.anti_alias = true;
+            tmp.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    // Centered percentage digits inside battery body
+    let txt = format!("{pct}");
+    let fpx = if pct >= 100 { (8.2 * dpi).round().max(7.0) as i32 } else { (9.2 * dpi).round().max(8.0) as i32 };
+    let font = Font { face: gfx::ui_face(), px: fpx, weight: 700 };
+    if let Some(glyph) = gfx::smooth_text(&txt, font) {
+        let tx = ((body_w - glyph.width() as f32) / 2.0).round() as i32;
+        let ty = ((h - glyph.height() as f32) / 2.0).round() as i32;
+        if !colored {
+            // Knock out digits where they overlap the bright white fill bar, draw crisp white over empty track
+            let (gw, gh) = (glyph.width() as i32, glyph.height() as i32);
+            let fill_right = (inset + fill_w).round() as i32;
+            let (tw_i, th_i) = (tmp.width() as i32, tmp.height() as i32);
+            let gdata = glyph.data();
+            let tdata = tmp.data_mut();
+            for gy in 0..gh {
+                let dy = ty + gy;
+                if dy < 0 || dy >= th_i { continue; }
+                for gx in 0..gw {
+                    let dx = tx + gx;
+                    if dx < 0 || dx >= tw_i { continue; }
+                    let ta = gdata[((gy * gw + gx) * 4 + 3) as usize] as u32;
+                    if ta == 0 { continue; }
+                    let idx = ((dy * tw_i + dx) * 4) as usize;
+                    if dx < fill_right {
+                        // Cut out through the white fill so wallpaper/solid bar shows through crisply
+                        let inv = 255 - ta;
+                        tdata[idx] = ((tdata[idx] as u32 * inv) / 255) as u8;
+                        tdata[idx + 1] = ((tdata[idx + 1] as u32 * inv) / 255) as u8;
+                        tdata[idx + 2] = ((tdata[idx + 2] as u32 * inv) / 255) as u8;
+                        tdata[idx + 3] = ((tdata[idx + 3] as u32 * inv) / 255) as u8;
+                    } else {
+                        // Bright white digit over dark/empty track
+                        let inv = 255 - ta;
+                        tdata[idx] = (ta + (tdata[idx] as u32 * inv) / 255).min(255) as u8;
+                        tdata[idx + 1] = (ta + (tdata[idx + 1] as u32 * inv) / 255).min(255) as u8;
+                        tdata[idx + 2] = (ta + (tdata[idx + 2] as u32 * inv) / 255).min(255) as u8;
+                        tdata[idx + 3] = (ta + (tdata[idx + 3] as u32 * inv) / 255).min(255) as u8;
+                    }
+                }
+            }
+        } else {
+            // Colored fill (charging green / low orange-red): crisp white digits on top
+            tmp.draw_pixmap(tx, ty, glyph.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+    }
+
+    pm.draw_pixmap(x.round() as i32, y.round() as i32, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+
+    // Compact charging bolt right beside the terminal nub so it never overlaps the digits
+    if plugged {
+        let (bh_b, bw_b) = (h * 0.72, h * 0.72 * 0.56);
+        let (cx, cy) = (x + w + 3.0 * dpi, y + h / 2.0);
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + bw_b * 0.12, cy - bh_b / 2.0);
+        pb.line_to(cx - bw_b * 0.50, cy + bh_b * 0.08);
+        pb.line_to(cx - bw_b * 0.02, cy + bh_b * 0.08);
+        pb.line_to(cx - bw_b * 0.12, cy + bh_b / 2.0);
+        pb.line_to(cx + bw_b * 0.50, cy - bh_b * 0.08);
+        pb.line_to(cx + bw_b * 0.02, cy - bh_b * 0.08);
+        pb.close();
+        if let Some(p) = pb.finish() {
+            pm.fill_path(&p, &white(255), FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
 pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
     let nub_w = (w * 0.07).max(1.5);
     let body_w = w - nub_w - w * 0.03;

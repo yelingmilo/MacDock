@@ -2894,6 +2894,36 @@ impl Dock {
                 }
             }
             if let Some(ic) = &it.icon {
+                // Soft multi-layer drop shadow under each dock icon (scaled by DockShadowDepth, 0 extra RAM)
+                let sh_str = self.cfg.dock_shadow_depth.clamp(0.0, 2.0);
+                if sh_str > 0.05 && opacity > 0.05 {
+                    let mut sp = Paint::default();
+                    sp.anti_alias = true;
+                    let sz = it.size;
+                    // 2 soft diffused squircle layers tucked cleanly behind the icon silhouette
+                    for (dy, pad, a_base) in [(0.075, 0.06, 26.0), (0.045, 0.09, 36.0)] {
+                        let sw = (sz * (1.0 - 2.0 * pad)) as f32;
+                        let sh = (sz * (1.0 - 2.0 * pad)) as f32;
+                        let sx = (ix + sz * pad) as f32;
+                        let sy = (iy + sz * (pad + dy)) as f32;
+                        let sr = (sw * 0.24).max(2.0);
+                        if let Some(rp) = gfx::rrect(sx, sy, sw, sh, sr) {
+                            let al = (a_base * sh_str.min(1.4) * opacity).round().clamp(0.0, 90.0) as u8;
+                            sp.set_color(Color::from_rgba8(0, 0, 0, al));
+                            pm.fill_path(&rp, &sp, FillRule::Winding, base, item_mask);
+                        }
+                    }
+                    // Subtle grounding contact shadow right under the icon's bottom edge
+                    let cw = (sz * 0.68) as f32;
+                    let ch = (sz * 0.11).max(3.0) as f32;
+                    let cx = (ix + (sz - cw as f64) * 0.5) as f32;
+                    let cy = (iy + sz * 0.91) as f32;
+                    if let Some(cp) = gfx::rrect(cx, cy, cw, ch, ch * 0.5) {
+                        let al = (34.0 * sh_str.min(1.4) * opacity).round().clamp(0.0, 85.0) as u8;
+                        sp.set_color(Color::from_rgba8(0, 0, 0, al));
+                        pm.fill_path(&cp, &sp, FillRule::Winding, base, item_mask);
+                    }
+                }
                 let s = (it.size / ic.height() as f64) as f32;
                 let tf = base.pre_translate(ix as f32, iy as f32).pre_scale(s, s);
                 let pp = PixmapPaint { opacity: opacity as f32, quality: FilterQuality::Bilinear, ..Default::default() };

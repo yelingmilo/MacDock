@@ -1218,6 +1218,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         dim: (cfg.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8,
         vibrancy: cfg.launchpad_vibrancy as f32,
         aurora: cfg.launchpad_aurora,
+        tint: config::parse_hex_rgb(&cfg.launchpad_tint_color),
     });
     if cfg.menu_bar && cfg.ai_usage {
         ai_usage::start(cfg.claude_limit_5h, cfg.claude_usage_oauth, || {});

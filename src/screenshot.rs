@@ -746,6 +746,72 @@ impl OverlayState {
                 }
             }
         }
+
+        // Hover tooltip pill explaining each toolbar icon/color/width in Chinese/English
+        if let Some(hid) = self.hover_btn {
+            if let Some(btn) = self.btns.iter().find(|b| b.id == hid).copied() {
+                let tip: Option<&str> = match hid {
+                    ID_T_RECT => Some(if zh { "矩形" } else { "Rectangle" }),
+                    ID_T_ELLIPSE => Some(if zh { "椭圆" } else { "Ellipse" }),
+                    ID_T_ARROW => Some(if zh { "箭头" } else { "Arrow" }),
+                    ID_T_BRUSH => Some(if zh { "画笔" } else { "Brush" }),
+                    ID_T_MOSAIC => Some(if zh { "马赛克" } else { "Mosaic" }),
+                    ID_T_STEP => Some(if zh { "序号标注" } else { "Step Number" }),
+                    ID_T_TEXT => Some(if zh { "文字" } else { "Text" }),
+                    ID_UNDO => Some(if zh { "撤销 (Ctrl+Z)" } else { "Undo (Ctrl+Z)" }),
+                    ID_REDO => Some(if zh { "重做 (Ctrl+Y)" } else { "Redo (Ctrl+Y)" }),
+                    ID_PIN => Some(if zh { "贴图悬浮置顶" } else { "Pin to Screen" }),
+                    ID_SAVE => Some(if zh { "保存为 PNG" } else { "Save PNG" }),
+                    ID_COPY => Some(if zh { "复制到剪贴板" } else { "Copy to Clipboard" }),
+                    ID_CLOSE => Some(if zh { "取消截图 (Esc)" } else { "Cancel (Esc)" }),
+                    x if x == ID_W_BASE => Some(if zh { "线宽：细" } else { "Width: Thin" }),
+                    x if x == ID_W_BASE + 1 => Some(if zh { "线宽：中" } else { "Width: Medium" }),
+                    x if x == ID_W_BASE + 2 => Some(if zh { "线宽：粗" } else { "Width: Thick" }),
+                    x if x == ID_COL_BASE => Some(if zh { "颜色：红" } else { "Color: Red" }),
+                    x if x == ID_COL_BASE + 1 => Some(if zh { "颜色：橙" } else { "Color: Orange" }),
+                    x if x == ID_COL_BASE + 2 => Some(if zh { "颜色：黄" } else { "Color: Yellow" }),
+                    x if x == ID_COL_BASE + 3 => Some(if zh { "颜色：绿" } else { "Color: Green" }),
+                    x if x == ID_COL_BASE + 4 => Some(if zh { "颜色：蓝" } else { "Color: Blue" }),
+                    x if x == ID_COL_BASE + 5 => Some(if zh { "颜色：白" } else { "Color: White" }),
+                    _ => None,
+                };
+                if let Some(label) = tip {
+                    let font = Font { face: gfx::ui_face(), px: 12, weight: 500 };
+                    if let Some(tp) = gfx::smooth_text(label, font) {
+                        let pw = tp.width() as f32 + 16.0;
+                        let ph = tp.height() as f32 + 8.0;
+                        let is_sub = hid >= ID_W_BASE;
+                        let px = (btn.x + (btn.w - pw) / 2.0).clamp(6.0, (self.vw as f32 - pw - 6.0).max(6.0));
+                        let py = if is_sub {
+                            let below = ty + main_h + 6.0 + sub_h + 6.0;
+                            if below + ph <= self.vh as f32 - 4.0 { below } else { btn.y - ph - 6.0 }
+                        } else if ty - ph - 6.0 >= 4.0 {
+                            ty - ph - 6.0
+                        } else {
+                            ty + main_h + 6.0
+                        };
+                        if let Some(p) = gfx::rrect(px, py, pw, ph, 6.0) {
+                            let mut bg = Paint::default();
+                            bg.anti_alias = true;
+                            bg.set_color(Color::from_rgba8(24, 20, 18, 242));
+                            pm.fill_path(&p, &bg, FillRule::Winding, Transform::identity(), None);
+                            let mut rim = Paint::default();
+                            rim.anti_alias = true;
+                            rim.set_color(Color::from_rgba8(255, 255, 255, 58));
+                            pm.stroke_path(&p, &rim, &Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
+                        }
+                        pm.draw_pixmap(
+                            (px + 8.0).round() as i32,
+                            (py + 4.0).round() as i32,
+                            tp.as_ref(),
+                            &PixmapPaint::default(),
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn hit_btn(&self, px: i32, py: i32) -> Option<u32> {

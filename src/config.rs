@@ -130,6 +130,7 @@ pub struct Config {
     pub launchpad_vibrancy: f64,
     pub launchpad_aurora: bool,
     pub launchpad_aurora_strength: f64,
+    pub launchpad_tint_color: String,
     /// Dock glassification & liveliness beautification
     pub dock_preset: String,
     pub dock_radius: f64,
@@ -335,6 +336,7 @@ impl Default for Config {
             launchpad_vibrancy: 1.15,
             launchpad_aurora: true,
             launchpad_aurora_strength: 0.28,
+            launchpad_tint_color: String::new(),
             dock_preset: "liquid".into(),
             dock_radius: 24.0,
             dock_blur_passes: 2,
@@ -474,6 +476,9 @@ impl Config {
             if ["frosted", "clear", "aurora", "midnight", "custom"].contains(&s.as_str()) {
                 c.launchpad_backdrop_preset = s;
             }
+        }
+        if let Some(s) = v.remove("LaunchpadTintColor").and_then(|x| x.as_str().map(String::from)) {
+            c.launchpad_tint_color = s.trim().to_string();
         }
         if let Some(s) = v.remove("DockStylePreset").and_then(|x| x.as_str().map(String::from)) {
             if ["liquid", "frosted_dark", "aurora", "amber", "ice", "custom"].contains(&s.as_str()) {
@@ -623,6 +628,7 @@ impl Config {
         m.insert("LaunchpadVibrancy".into(), json!(self.launchpad_vibrancy));
         m.insert("LaunchpadAurora".into(), json!(self.launchpad_aurora));
         m.insert("LaunchpadAuroraStrength".into(), json!(self.launchpad_aurora_strength));
+        m.insert("LaunchpadTintColor".into(), json!(self.launchpad_tint_color));
         m.insert("DockStylePreset".into(), json!(self.dock_preset));
         m.insert("DockRadius".into(), json!(self.dock_radius));
         m.insert("DockBlurPasses".into(), json!(self.dock_blur_passes));
@@ -709,6 +715,7 @@ impl Config {
                 self.launchpad_vibrancy = 1.15;
                 self.launchpad_aurora = false;
                 self.launchpad_aurora_strength = 0.25;
+                self.launchpad_tint_color.clear();
             }
             "clear" => {
                 self.launchpad_blur = 3.0;
@@ -716,6 +723,7 @@ impl Config {
                 self.launchpad_vibrancy = 1.25;
                 self.launchpad_aurora = false;
                 self.launchpad_aurora_strength = 0.15;
+                self.launchpad_tint_color.clear();
             }
             "aurora" => {
                 self.launchpad_blur = 12.0;
@@ -723,6 +731,7 @@ impl Config {
                 self.launchpad_vibrancy = 1.45;
                 self.launchpad_aurora = true;
                 self.launchpad_aurora_strength = 0.42;
+                self.launchpad_tint_color = "#183B6B".into();
             }
             "midnight" => {
                 self.launchpad_blur = 16.0;
@@ -730,6 +739,7 @@ impl Config {
                 self.launchpad_vibrancy = 1.10;
                 self.launchpad_aurora = true;
                 self.launchpad_aurora_strength = 0.22;
+                self.launchpad_tint_color = "#0D1326".into();
             }
             _ => {}
         }
@@ -841,4 +851,19 @@ mod tests {
         let both = Config::from_value(Some(json!({ "DockLiquidGlass": false, "LiveGlass": true, "AppsInDock": true }))).unwrap();
         assert!(both.live_glass);
     }
+}
+
+/// Parses `#RRGGBB` into `(r, g, b)`; returns `(0, 0, 0)` when empty or invalid.
+pub fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&h[0..2], 16),
+            u8::from_str_radix(&h[2..4], 16),
+            u8::from_str_radix(&h[4..6], 16),
+        ) {
+            return (r, g, b);
+        }
+    }
+    (0, 0, 0)
 }

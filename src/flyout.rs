@@ -58,11 +58,12 @@ pub struct BackdropCfg {
     pub dim: u8,
     pub vibrancy: f32,
     pub aurora: bool,
+    pub tint: (u8, u8, u8),
 }
 
 impl Default for BackdropCfg {
     fn default() -> Self {
-        Self { blur: 9.0, dim: 0x5A, vibrancy: 1.05, aurora: true }
+        Self { blur: 9.0, dim: 0x5A, vibrancy: 1.05, aurora: true, tint: (0, 0, 0) }
     }
 }
 
@@ -71,6 +72,7 @@ static BACKDROP_CFG: std::sync::Mutex<BackdropCfg> = std::sync::Mutex::new(Backd
     dim: 0x5A,
     vibrancy: 1.05,
     aurora: true,
+    tint: (0, 0, 0),
 });
 
 /// Cached 1/8-scale unblurred wallpaper (only ~155 KB at 1080p) for instant slider re-blurring;
@@ -161,7 +163,7 @@ fn stage_backdrop(w: u32, h: u32) -> std::sync::Arc<Pixmap> {
     }
     if cfg.dim > 0 {
         let mut veil = Paint::default();
-        veil.set_color(Color::from_rgba8(0, 0, 0, cfg.dim));
+        veil.set_color(Color::from_rgba8(cfg.tint.2, cfg.tint.1, cfg.tint.0, cfg.dim));
         pm.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &veil, Transform::identity(), None);
     }
     let b = std::sync::Arc::new(pm);

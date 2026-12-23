@@ -481,6 +481,18 @@ const ID_BP_BLUR: u32 = 210;
 const ID_BP_DIM: u32 = 211;
 const ID_BP_VIB: u32 = 212;
 const ID_BP_AURORA: u32 = 213;
+const ID_BP_COLOR: u32 = 220; // 220..227 background tint color swatches
+
+const BP_COLORS: [(u8, u8, u8); 8] = [
+    (0, 0, 0),       // Default neutral
+    (24, 59, 107),   // Ocean Blue
+    (61, 31, 94),    // Aurora Violet
+    (18, 72, 62),    // Forest Teal
+    (90, 34, 48),    // Sunset Rose
+    (78, 47, 20),    // Warm Amber
+    (37, 99, 235),   // Sky Blue
+    (215, 224, 240), // Frost Silver
+];
 const ID_DOT: u32 = 100; // 100..199 the page dots
 
 pub struct Launchpad {
@@ -519,6 +531,7 @@ pub struct Launchpad {
     bp_dim: u8,
     bp_vib: f32,
     bp_aurora: bool,
+    bp_tint: (u8, u8, u8),
 }
 
 /// Wheel units of touchpad scrolling that move one whole page.
@@ -545,11 +558,13 @@ impl Launchpad {
         l.bp_dim = (cfg.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8;
         l.bp_vib = cfg.launchpad_vibrancy as f32;
         l.bp_aurora = cfg.launchpad_aurora;
+        l.bp_tint = crate::config::parse_hex_rgb(&cfg.launchpad_tint_color);
         crate::flyout::set_backdrop_cfg(crate::flyout::BackdropCfg {
             blur: l.bp_blur,
             dim: l.bp_dim,
             vibrancy: l.bp_vib,
             aurora: l.bp_aurora,
+            tint: l.bp_tint,
         });
         l.pick_up();
         refresh();
@@ -567,6 +582,7 @@ impl Launchpad {
             bp_dim: 90,
             bp_vib: 1.1,
             bp_aurora: true,
+            bp_tint: (0, 0, 0),
         }
     }
 
@@ -837,6 +853,7 @@ impl Launchpad {
             dim: self.bp_dim,
             vibrancy: self.bp_vib,
             aurora: self.bp_aurora,
+            tint: self.bp_tint,
         });
         let mut cfg = crate::config::Config::load();
         cfg.launchpad_backdrop_preset = self.bp_preset.clone();
@@ -844,12 +861,17 @@ impl Launchpad {
         cfg.launchpad_dim = self.bp_dim as f64 / 255.0;
         cfg.launchpad_vibrancy = self.bp_vib as f64;
         cfg.launchpad_aurora = self.bp_aurora;
+        cfg.launchpad_tint_color = if self.bp_tint == (0, 0, 0) {
+            String::new()
+        } else {
+            format!("#{:02X}{:02X}{:02X}", self.bp_tint.0, self.bp_tint.1, self.bp_tint.2)
+        };
         cfg.save();
     }
 
     fn draw_backdrop_popover(&self, ui: &mut Ui, right_x: f32, top_y: f32) {
         let pw = 272.0;
-        let ph = 228.0;
+        let ph = 276.0;
         let px = (right_x - pw).max(16.0);
         let py = top_y;
         let zh = crate::i18n::is_zh();
@@ -899,6 +921,26 @@ impl Launchpad {
             ui.circle(kx, sy + 8.0, if hov { 6.5 } else { 5.5 }, white(0xFF));
             y += 38.0;
         }
+
+        ui.text_mid(lx, y + 7.0, if zh { "背景颜色" } else { "Background Color" }, 11.5, 500, white(0xDD), iw);
+        y += 18.0;
+        let sw_r = 9.0;
+        let sw_step = iw / BP_COLORS.len() as f32;
+        for (i, &(r, g, b)) in BP_COLORS.iter().enumerate() {
+            let cx = lx + sw_step * (i as f32 + 0.5);
+            let cy = y + 11.0;
+            let active = self.bp_tint == (r, g, b);
+            let hov = ui.hit(ID_BP_COLOR + i as u32, cx - 12.0, cy - 12.0, 24.0, 24.0);
+            if active || hov {
+                ui.circle(cx, cy, sw_r + 2.5, white(if active { 0xF5 } else { 0x60 }));
+            }
+            let (dr, dg, db) = if (r, g, b) == (0, 0, 0) { (36, 38, 46) } else { (r, g, b) };
+            ui.circle(cx, cy, sw_r, (dr, dg, db, 0xFF));
+            if (r, g, b) == (0, 0, 0) {
+                ui.circle(cx, cy, sw_r - 2.0, (22, 24, 30, 0xFF));
+            }
+        }
+        y += 30.0;
 
         let hov_a = ui.hit(ID_BP_AURORA, lx, y, iw, 26.0);
         if hov_a {
@@ -1111,6 +1153,7 @@ impl Content for Launchpad {
             self.bp_dim = (tmp.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8;
             self.bp_vib = tmp.launchpad_vibrancy as f32;
             self.bp_aurora = tmp.launchpad_aurora;
+            self.bp_tint = crate::config::parse_hex_rgb(&tmp.launchpad_tint_color);
             self.save_backdrop();
             return Cmd::None;
         }
@@ -1126,6 +1169,15 @@ impl Content for Launchpad {
         }
         if id == ID_BP_VIB {
             self.bp_vib = ((0.5 + fx.clamp(0.0, 1.0) * 1.5) * 20.0).round() / 20.0;
+            self.save_backdrop();
+            return Cmd::None;
+        }
+        if (ID_BP_COLOR..ID_BP_COLOR + BP_COLORS.len() as u32).contains(&id) {
+            let col = BP_COLORS[(id - ID_BP_COLOR) as usize];
+            self.bp_tint = col;
+            if col != (0, 0, 0) && self.bp_dim < 70 {
+                self.bp_dim = 100;
+            }
             self.save_backdrop();
             return Cmd::None;
         }
