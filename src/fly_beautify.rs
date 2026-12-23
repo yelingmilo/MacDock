@@ -26,6 +26,7 @@ const ID_TOG_GLOW: u32 = 32;
 const ID_TOG_ADAPTIVE: u32 = 33;
 const ID_TOG_REFLECTION: u32 = 34;
 const ID_SL_REFLECTION: u32 = 35;
+const ID_TOG_SHADOW: u32 = 36;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -202,14 +203,27 @@ impl Content for BeautifyFly {
                     &format!("{} px", self.cfg.dock_radius.round() as i32),
                     ((self.cfg.dock_radius as f32 - 8.0) / 24.0).clamp(0.0, 1.0),
                 );
+                let sh_val = if self.cfg.dock_icon_shadow { self.cfg.dock_shadow_depth } else { 0.0 };
+                let sh_lbl = if sh_val <= 0.01 { if zh { "关闭".to_string() } else { "Off".to_string() } } else { format!("{:.0}%", sh_val * 100.0) };
                 y = self.draw_slider(
                     ui,
                     ID_SL_SHADOW,
                     y,
                     w,
-                    if zh { "悬浮阴影深度" } else { "Shadow Depth" },
-                    &format!("{:.0}%", self.cfg.dock_shadow_depth * 100.0),
-                    (self.cfg.dock_shadow_depth as f32).clamp(0.0, 1.0),
+                    if zh { "图标阴影强度" } else { "Icon Shadow" },
+                    &sh_lbl,
+                    (sh_val as f32).clamp(0.0, 1.0),
+                );
+                let refl_val = if self.cfg.dock_icon_reflection { self.cfg.dock_reflection_opacity } else { 0.0 };
+                let refl_lbl = if refl_val <= 0.01 { if zh { "关闭".to_string() } else { "Off".to_string() } } else { format!("{:.0}%", refl_val * 100.0) };
+                y = self.draw_slider(
+                    ui,
+                    ID_SL_REFLECTION,
+                    y,
+                    w,
+                    if zh { "图标倒影亮度" } else { "Icon Reflection" },
+                    &refl_lbl,
+                    (refl_val as f32).clamp(0.0, 1.0),
                 );
             }
             Tab::Lively => {
@@ -254,6 +268,25 @@ impl Content for BeautifyFly {
                 );
                 y = self.draw_toggle(
                     ui,
+                    ID_TOG_SHADOW,
+                    y,
+                    w,
+                    if zh { "程序坞图标阴影" } else { "Dock Icon Shadow" },
+                    self.cfg.dock_icon_shadow,
+                );
+                if self.cfg.dock_icon_shadow {
+                    y = self.draw_slider(
+                        ui,
+                        ID_SL_SHADOW,
+                        y + 2.0,
+                        w,
+                        if zh { "阴影深度" } else { "Shadow Depth" },
+                        &format!("{:.0}%", (self.cfg.dock_shadow_depth * 100.0).clamp(0.0, 100.0)),
+                        (self.cfg.dock_shadow_depth as f32).clamp(0.0, 1.0),
+                    );
+                }
+                y = self.draw_toggle(
+                    ui,
                     ID_TOG_REFLECTION,
                     y,
                     w,
@@ -266,9 +299,9 @@ impl Content for BeautifyFly {
                         ID_SL_REFLECTION,
                         y + 2.0,
                         w,
-                        if zh { "倒影通透强度" } else { "Reflection Strength" },
-                        &format!("{:.0}%", (self.cfg.dock_reflection_opacity / 0.85 * 100.0).clamp(0.0, 100.0)),
-                        (self.cfg.dock_reflection_opacity as f32 / 0.85).clamp(0.0, 1.0),
+                        if zh { "倒影通透亮度" } else { "Reflection Brightness" },
+                        &format!("{:.0}%", (self.cfg.dock_reflection_opacity * 100.0).clamp(0.0, 100.0)),
+                        (self.cfg.dock_reflection_opacity as f32).clamp(0.0, 1.0),
                     );
                 }
             }
@@ -286,8 +319,10 @@ impl Content for BeautifyFly {
                 self.cfg.apply_dock_preset("clear");
                 self.cfg.dock_bounce_power = 1.0;
                 self.cfg.dock_hover_glow = true;
+                self.cfg.dock_icon_shadow = true;
+                self.cfg.dock_shadow_depth = 1.0;
                 self.cfg.dock_icon_reflection = true;
-                self.cfg.dock_reflection_opacity = 0.38;
+                self.cfg.dock_reflection_opacity = 0.62;
                 self.emit();
             }
             id if (ID_PRESET_BASE..ID_PRESET_BASE + 5).contains(&id) => {
@@ -322,7 +357,16 @@ impl Content for BeautifyFly {
                 self.emit();
             }
             ID_SL_SHADOW => {
-                self.cfg.dock_shadow_depth = (fx * 20.0).round() / 20.0;
+                let v = (fx * 20.0).round() / 20.0;
+                self.cfg.dock_shadow_depth = v;
+                self.cfg.dock_icon_shadow = v > 0.01;
+                self.emit();
+            }
+            ID_TOG_SHADOW => {
+                self.cfg.dock_icon_shadow = !self.cfg.dock_icon_shadow;
+                if self.cfg.dock_icon_shadow && self.cfg.dock_shadow_depth < 0.05 {
+                    self.cfg.dock_shadow_depth = 1.0;
+                }
                 self.emit();
             }
             ID_SL_VIBRANCY => {
@@ -347,10 +391,15 @@ impl Content for BeautifyFly {
             }
             ID_TOG_REFLECTION => {
                 self.cfg.dock_icon_reflection = !self.cfg.dock_icon_reflection;
+                if self.cfg.dock_icon_reflection && self.cfg.dock_reflection_opacity < 0.05 {
+                    self.cfg.dock_reflection_opacity = 0.62;
+                }
                 self.emit();
             }
             ID_SL_REFLECTION => {
-                self.cfg.dock_reflection_opacity = (fx * 0.85 * 20.0).round() / 20.0;
+                let v = (fx * 20.0).round() / 20.0;
+                self.cfg.dock_reflection_opacity = v;
+                self.cfg.dock_icon_reflection = v > 0.01;
                 self.emit();
             }
             _ => {}

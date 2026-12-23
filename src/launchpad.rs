@@ -1018,10 +1018,10 @@ impl Content for Launchpad {
 
     fn closing(&mut self) {
         NOTIFY.store(0, Ordering::Relaxed);
-        crate::flyout::release_backdrop_src();
+        crate::flyout::forget_backdrop();
         self.apps.clear();
         trim_icons();
-        crate::gfx::trim_working_set();
+        crate::gfx::trim_working_set_now();
     }
 
     fn data(&mut self) {

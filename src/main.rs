@@ -1230,9 +1230,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let hide_taskbar = cfg.hide_taskbar;
     let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, island, secondary_bars: Vec::new(), fly: None, fly_bar: None, win: None, win_widgets: false, fullscreen: false, explorer_pid: taskbar::explorer_pid(), wallpaper: wallpaper::Slideshow::new(), started };
     app.apply_genie_timing();
-    if app.dock.config().launchpad_style == "classic" {
-        flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
-    }
+    // Backdrop is built lazily at 1/2-res on Launchpad open and freed on close to keep RSS < 20 MB.
     if let Some(b) = app.bar.as_mut() {
         b.set_auto_hide(app.dock.config().menu_bar_auto_hide);
         b.start(); // reserve the top strip before the dock measures the work area

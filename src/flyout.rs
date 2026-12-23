@@ -119,6 +119,8 @@ pub fn warm_backdrop() {
 
 /// The wallpaper at `w` x `h`, blurred, vibrance-tuned and dimmed according to Launchpad backdrop settings.
 fn stage_backdrop(w: u32, h: u32) -> std::sync::Arc<Pixmap> {
+    // Half-resolution blurred backdrop: 75% less RAM (~2 MB at 1080p) & 4x faster draw, visually identical once blurred.
+    let (w, h) = ((w / 2).max(1), (h / 2).max(1));
     let mut cache = BACKDROP.lock().unwrap();
     if let Some(b) = cache.as_ref().filter(|b| b.width() == w && b.height() == h) {
         return b.clone();
@@ -863,8 +865,9 @@ impl Flyout {
             if !use_motion || IsIconic(self.hwnd).as_bool() {
                 self.surface = None;
                 self.stage_pm = None;
+                forget_backdrop();
                 let _ = DestroyWindow(self.hwnd);
-                gfx::trim_working_set();
+                gfx::trim_working_set_now();
                 return;
             }
             // fade out like a macOS menu: clicks go through it meanwhile, and its own thread destroys it after
@@ -884,7 +887,8 @@ impl Flyout {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
-            gfx::trim_working_set();
+            forget_backdrop();
+            gfx::trim_working_set_now();
         });
     }
 
@@ -1088,7 +1092,13 @@ impl Flyout {
             self.stage_pm = Pixmap::new(pw, ph);
         }
         let Some(frame) = self.stage_pm.as_mut() else { return };
-        frame.data_mut().copy_from_slice(back.data());
+        if back.width() == pw && back.height() == ph {
+            frame.data_mut().copy_from_slice(back.data());
+        } else {
+            let bp = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+            let btf = Transform::from_scale(pw as f32 / back.width() as f32, ph as f32 / back.height() as f32);
+            frame.draw_pixmap(0, 0, back.as_ref().as_ref(), &bp, btf, None);
+        }
         if motion() && backdrop_cfg().aurora {
             draw_aurora_drift(frame, self.born.elapsed().as_secs_f32());
         }
@@ -1366,7 +1376,8 @@ pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32
     let (pw, ph) = ((w * s) as u32, (h * s) as u32);
     assert!(content.stage(w, h));
     let back = stage_backdrop(pw, ph);
-    let mut pm = (*back).clone();
+    let mut pm = Pixmap::new(pw, ph).unwrap();
+    pm.draw_pixmap(0, 0, back.as_ref().as_ref(), &PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, Transform::from_scale(pw as f32 / back.width() as f32, ph as f32 / back.height() as f32), None);
     let mut spots = Vec::new();
     let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
     content.draw(&mut ui);

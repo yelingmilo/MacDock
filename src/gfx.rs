@@ -1136,14 +1136,13 @@ pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
     }
 }
 
-/// Hint Windows to trim unused pages from the process working set (rate-limited).
-pub fn trim_working_set() {
+fn trim_working_set_min(min_gap_ms: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let prev = LAST_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(prev) < 1500 {
+    if now.saturating_sub(prev) < min_gap_ms {
         return;
     }
     if LAST_MS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
@@ -1152,6 +1151,16 @@ pub fn trim_working_set() {
             let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
         }
     }
+}
+
+/// Hint Windows to trim unused pages from the process working set (passive, 12 s rate-limit to prevent page-fault stutter).
+pub fn trim_working_set() {
+    trim_working_set_min(12_000);
+}
+
+/// Immediately reclaim working set after closing a heavy popup (Launchpad / Apps / Screenshot).
+pub fn trim_working_set_now() {
+    trim_working_set_min(1_200);
 }
 
 fn icon_cache_path(parsing: &str, max_px: u32) -> Option<String> {

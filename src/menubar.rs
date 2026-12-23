@@ -226,6 +226,8 @@ static NET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::M
 
 static NET_RX_BPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NET_TX_BPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NOTIF_UNREAD_CACHE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NOTIF_CENTER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static NET_SPEED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[repr(C)]
@@ -349,6 +351,10 @@ fn watch_net() {
                         Net::WiredLimited => 7,
                     };
                     NET.store(c, std::sync::atomic::Ordering::Relaxed);
+                    if NOTIF_CENTER_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                        let u = crate::badges::unread_notifications();
+                        NOTIF_UNREAD_CACHE.store(u, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 if NET_SPEED_ON.load(std::sync::atomic::Ordering::Relaxed) {
                     let now = Instant::now();
@@ -972,13 +978,12 @@ impl MenuBar {
                 self.dirty = true;
             }
         }
+        NOTIF_CENTER_ON.store(self.notif_center, std::sync::atomic::Ordering::Relaxed);
         if self.notif_center {
-            if self.notif_tick % 5 == 0 {
-                let u = crate::badges::unread_notifications();
-                if u != self.notif_unread {
-                    self.notif_unread = u;
-                    self.dirty = true;
-                }
+            let u = NOTIF_UNREAD_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+            if u != self.notif_unread {
+                self.notif_unread = u;
+                self.dirty = true;
             }
             self.notif_tick = self.notif_tick.wrapping_add(1);
         }

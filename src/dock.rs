@@ -443,6 +443,8 @@ pub struct Dock {
     over: Option<Pixmap>, // icons, rim, labels: everything drawn over the glass
     glass_layer: Option<([u32; 6], Pixmap, i32, i32)>, // the finished glass, kept while the plate and what is behind stay put
     behind: Option<(windows::Win32::Foundation::RECT, u64, usize, Pixmap)>, // the composed backdrop, kept while nothing behind changes
+    refl_scratch: Option<Pixmap>, // tiny reusable scratch buffer for icon reflections (0 per-frame allocs)
+    clip_mask_cache: Option<([u32; 5], Mask)>, // cached horizontal scroll fade mask
     label: Option<(String, Pixmap)>,
     label_alpha: f64,
     menu_up: bool, // a dock menu is open: no hover label over it
@@ -538,7 +540,7 @@ impl Dock {
         self.reserved.unwrap_or(self.display.rect).bottom as f64 / self.dpi - self.win_h
     }
     fn icon_px(&self) -> u32 {
-        (self.cfg.icon_size * self.cfg.magnify * self.dpi).ceil() as u32
+        ((self.cfg.icon_size * self.cfg.magnify * self.dpi).ceil() as u32).clamp(32, 144)
     }
 
     pub fn new(hwnd: HWND, cfg: Config, display: Display) -> Dock {
@@ -547,7 +549,7 @@ impl Dock {
         let now = Instant::now();
         Dock {
             hwnd, cfg, display, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
-            win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
+            win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, refl_scratch: None, clip_mask_cache: None, glass_layer: None, over: None, wall_strip: None,
             glass_timer: false,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
             plate_w: 0.0, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
@@ -890,8 +892,8 @@ impl Dock {
         // 240 px wide: light enough blur that the wallpaper still reads through the glass, as on macOS
         let fh = (240.0 * self.screen_h / self.screen_w).round().max(1.0) as u32;
         self.frost = gfx::wallpaper_on(Some(self.display.rect), 240, fh);
-        let gw = (self.screen_w * self.dpi / 2.0).round().max(1.0) as u32;
-        let gh = (self.screen_h * self.dpi / 2.0).round().max(1.0) as u32;
+        let gw = (self.screen_w * self.dpi / 4.0).round().clamp(160.0, 960.0) as u32;
+        let gh = (self.screen_h * self.dpi / 4.0).round().clamp(90.0, 540.0) as u32;
         self.glass = gfx::wallpaper_on(Some(self.display.rect), gw, gh).map(|mut p| {
             gfx::blur(&mut p, 1.0);
             p
@@ -2399,16 +2401,18 @@ impl Dock {
         if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
             self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
             self.over = None;
+            self.behind = None;
+            self.wall_strip = None;
+            self.refl_scratch = None;
             if self.hide >= 1.0 {
                 // Fully slid off-screen (auto-hide): drop heavy offscreen buffers until next wake
                 self.surface = None;
-                self.behind = None;
                 self.glass_layer = None;
-                self.wall_strip = None;
+                self.clip_mask_cache = None;
                 self.frost = None;
                 self.glass = None;
-                gfx::trim_working_set();
             }
+            gfx::trim_working_set();
         }
     }
 
@@ -2538,6 +2542,7 @@ impl Dock {
                 ^ ((self.cfg.dock_shadow_depth.to_bits() as u64) << 48)
                 ^ ((self.cfg.dock_bounce_power.to_bits() as u64) << 12)
                 ^ ((self.cfg.dock_hover_glow as u64) << 20)
+                ^ ((self.cfg.dock_icon_shadow as u64) << 22)
                 ^ ((self.cfg.dock_icon_reflection as u64) << 21)
                 ^ ((self.cfg.dock_reflection_opacity.to_bits() as u64) << 28),
         );
@@ -2782,39 +2787,48 @@ impl Dock {
         // spanning the full height (so magnified icons above the plate aren't cut vertically).
         let can_left = self.scroll_max > 0.5 && self.scroll_x > 1.0;
         let can_right = self.scroll_max > 0.5 && self.scroll_x < self.scroll_max - 1.0;
-        let clip_mask = if self.scroll_max > 0.5 {
-            Mask::new(pw.max(1), ph.max(1)).map(|mut m| {
-                let w = m.width() as usize;
-                let h = m.height() as usize;
-                let cl = ((self.plate_left + 6.0) * dpi) as f64;
-                let cr = ((self.plate_left + self.plate_w - 6.0) * dpi) as f64;
-                let fade = (24.0 * dpi).max(1.0);
-                let mut row = vec![0u8; w];
-                for (px_x, cell) in row.iter_mut().enumerate() {
-                    let xf = px_x as f64 + 0.5;
-                    if xf < cl || xf > cr {
-                        *cell = 0;
-                    } else {
-                        let mut a = 1.0f64;
-                        if can_left && xf < cl + fade {
-                            a = a.min(((xf - cl) / fade).clamp(0.0, 1.0));
+        if self.scroll_max > 0.5 {
+            let mkey = [
+                pw.max(1),
+                ph.max(1),
+                (can_left as u32) | ((can_right as u32) << 1),
+                (self.plate_left * dpi * 4.0).round() as u32,
+                (self.plate_w * dpi * 4.0).round() as u32,
+            ];
+            if self.clip_mask_cache.as_ref().is_none_or(|(k, _)| *k != mkey) {
+                self.clip_mask_cache = Mask::new(pw.max(1), ph.max(1)).map(|mut m| {
+                    let w = m.width() as usize;
+                    let h = m.height() as usize;
+                    let cl = ((self.plate_left + 6.0) * dpi) as f64;
+                    let cr = ((self.plate_left + self.plate_w - 6.0) * dpi) as f64;
+                    let fade = (24.0 * dpi).max(1.0);
+                    let mut row = vec![0u8; w];
+                    for (px_x, cell) in row.iter_mut().enumerate() {
+                        let xf = px_x as f64 + 0.5;
+                        if xf < cl || xf > cr {
+                            *cell = 0;
+                        } else {
+                            let mut a = 1.0f64;
+                            if can_left && xf < cl + fade {
+                                a = a.min(((xf - cl) / fade).clamp(0.0, 1.0));
+                            }
+                            if can_right && xf > cr - fade {
+                                a = a.min(((cr - xf) / fade).clamp(0.0, 1.0));
+                            }
+                            *cell = (a * 255.0).round() as u8;
                         }
-                        if can_right && xf > cr - fade {
-                            a = a.min(((cr - xf) / fade).clamp(0.0, 1.0));
-                        }
-                        *cell = (a * 255.0).round() as u8;
                     }
-                }
-                let data = m.data_mut();
-                for y in 0..h {
-                    data[y * w..(y + 1) * w].copy_from_slice(&row);
-                }
-                m
-            })
+                    let data = m.data_mut();
+                    for y in 0..h {
+                        data[y * w..(y + 1) * w].copy_from_slice(&row);
+                    }
+                    (mkey, m)
+                });
+            }
         } else {
-            None
-        };
-        let mask_ref = clip_mask.as_ref();
+            self.clip_mask_cache = None;
+        }
+        let mask_ref = self.clip_mask_cache.as_ref().map(|(_, m)| m);
 
         for &sx in &self.seps {
             if self.scroll_max > 0.5 && (sx < self.plate_left + 4.0 || sx > self.plate_left + self.plate_w - 4.0) {
@@ -2896,38 +2910,56 @@ impl Dock {
                 }
             }
             if let Some(ic) = &it.icon {
-                // Translucent glass-shelf reflection beneath each dock icon (0 resident RAM)
+                // Luminous, zero-alloc glass-shelf reflection beneath each dock icon
                 if self.cfg.dock_icon_reflection && self.cfg.dock_reflection_opacity > 0.01 && opacity > 0.05 && !unclipped {
                     let bounce_fade = (1.0 - bounce / (b * 0.65).max(1.0)).clamp(0.0, 1.0);
-                    let refl_alpha = (self.cfg.dock_reflection_opacity.clamp(0.0, 0.85) * opacity * bounce_fade) as f32;
-                    let refl_y = plate_bottom - PAD + bounce * 0.18 + 0.4;
-                    let avail_h = (plate_bottom - 1.2 - refl_y).max(0.0);
+                    let refl_alpha = (self.cfg.dock_reflection_opacity.clamp(0.0, 1.0) * opacity * bounce_fade) as f32;
+                    let refl_y = plate_bottom - PAD + bounce * 0.16 + 0.3;
+                    let avail_h = (plate_bottom - 0.8 - refl_y).max(0.0);
                     if refl_alpha > 0.01 && avail_h > 1.5 && ic.width() > 0 && ic.height() > 0 {
                         let persp_y = 0.78f64;
-                        let src_dip = (avail_h / persp_y).min(it.size * 0.42);
-                        let src_rows = ((src_dip / it.size) * ic.height() as f64)
-                            .ceil()
-                            .clamp(1.0, ic.height() as f64) as u32;
-                        if let Some(mut refl_pm) = Pixmap::new(ic.width(), src_rows) {
-                            let iw = ic.width() as usize;
-                            let ih = ic.height() as usize;
+                        let src_dip = (avail_h / persp_y).min(it.size * 0.45);
+                        let step: usize = if ic.width() > 72 { 2 } else { 1 };
+                        let iw = ic.width() as usize;
+                        let ih = ic.height() as usize;
+                        let rw = (iw / step).max(1) as u32;
+                        let src_rows = ((src_dip / it.size) * ih as f64).ceil().clamp(1.0, ih as f64) as usize;
+                        let rh = (src_rows / step).max(1) as u32;
+                        if self.refl_scratch.as_ref().is_none_or(|p| p.width() != rw || p.height() != rh) {
+                            self.refl_scratch = Pixmap::new(rw, rh);
+                        }
+                        if let Some(refl_pm) = self.refl_scratch.as_mut() {
                             let src_data = ic.data();
                             let dst_data = refl_pm.data_mut();
-                            let denom = src_rows as f32;
-                            for ry in 0..src_rows as usize {
-                                let sy = ih - 1 - ry;
+                            let denom = rh as f32;
+                            let rwu = rw as usize;
+                            for ry in 0..rh as usize {
+                                let sy = ih.saturating_sub(1 + ry * step);
                                 let t = (1.0 - (ry as f32 + 0.5) / denom).clamp(0.0, 1.0);
-                                let k = ((t * t * t.sqrt() * refl_alpha).clamp(0.0, 1.0) * 256.0).round() as u32;
+                                // Bright, translucent glass falloff (t^1.35) so reflection stays crisp and luminous
+                                let k = ((t.powf(1.35) * refl_alpha).clamp(0.0, 1.0) * 256.0).round() as u32;
                                 let s_row = &src_data[sy * iw * 4..(sy + 1) * iw * 4];
-                                let d_row = &mut dst_data[ry * iw * 4..(ry + 1) * iw * 4];
-                                for i in 0..iw * 4 {
-                                    d_row[i] = ((s_row[i] as u32 * k) >> 8) as u8;
+                                let d_row = &mut dst_data[ry * rwu * 4..(ry + 1) * rwu * 4];
+                                if step == 1 {
+                                    for i in 0..rwu * 4 {
+                                        d_row[i] = ((s_row[i] as u32 * k) >> 8) as u8;
+                                    }
+                                } else {
+                                    for rx in 0..rwu {
+                                        let si = rx * step * 4;
+                                        let di = rx * 4;
+                                        d_row[di] = ((s_row[si] as u32 * k) >> 8) as u8;
+                                        d_row[di + 1] = ((s_row[si + 1] as u32 * k) >> 8) as u8;
+                                        d_row[di + 2] = ((s_row[si + 2] as u32 * k) >> 8) as u8;
+                                        d_row[di + 3] = ((s_row[si + 3] as u32 * k) >> 8) as u8;
+                                    }
                                 }
                             }
-                            let s = (it.size / ic.height() as f64) as f32;
+                            let sx = (it.size / rw as f64) as f32;
+                            let sy = ((it.size / ih as f64) * step as f64 * persp_y) as f32;
                             let rtf = base
                                 .pre_translate(ix as f32, refl_y as f32)
-                                .pre_scale(s, s * persp_y as f32);
+                                .pre_scale(sx, sy);
                             let rpp = PixmapPaint {
                                 opacity: 1.0,
                                 quality: FilterQuality::Bilinear,
@@ -2937,8 +2969,8 @@ impl Dock {
                         }
                     }
                 }
-                // Soft multi-layer drop shadow under each dock icon (scaled by DockShadowDepth, 0 extra RAM)
-                let sh_str = self.cfg.dock_shadow_depth.clamp(0.0, 2.0);
+                // Soft multi-layer drop shadow under each dock icon (toggleable + scaled by DockShadowDepth, 0 extra RAM)
+                let sh_str = if self.cfg.dock_icon_shadow { self.cfg.dock_shadow_depth.clamp(0.0, 2.0) } else { 0.0 };
                 if sh_str > 0.05 && opacity > 0.05 {
                     let mut sp = Paint::default();
                     sp.anti_alias = true;
