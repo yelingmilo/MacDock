@@ -66,12 +66,14 @@ pub struct CalFly {
     year: i32,
     month: i32,
     festive: bool,
+    show_lunar: bool,
 }
 
 impl CalFly {
     pub fn new() -> CalFly {
         let (y, m, _) = today();
-        CalFly { year: y, month: m, festive: crate::config::Config::load().festive() }
+        let cfg = crate::config::Config::load();
+        CalFly { year: y, month: m, festive: cfg.festive(), show_lunar: cfg.show_lunar }
     }
 
     fn step(&mut self, by: i32) {
@@ -102,7 +104,13 @@ impl Content for CalFly {
         let heads = if chinese { ["日", "一", "二", "三", "四", "五", "六"] } else { ["S", "M", "T", "W", "T", "F", "S"] };
         let date = if chinese { format!("{ty}年{tm}月{td}日 星期{}", heads[weekday_index]) } else { format!("{wd}, {td} {} {ty}", MONTHS[(tm - 1) as usize]) };
         ui.text_mid(2.0, 9.0, &date, 13.0, 600, white(0xF2), w - 4.0);
-        let mut y = 26.0;
+        let mut y = 24.0;
+        if self.show_lunar {
+            if let Some(lun) = crate::lunar::from_solar(ty, tm as u8, td as u8) {
+                ui.text_mid(2.0, y + 4.0, &lun.full(), 11.5, 500, white(0xA8), w - 4.0);
+                y += 16.0;
+            }
+        }
         if self.festive {
             ui.text_mid(2.0, y + 2.0, &christmas_line(ty, tm, td), 12.0, 500, XMAS_RED, w - 4.0);
             y += 18.0;
@@ -138,23 +146,25 @@ impl Content for CalFly {
         let n = days_in(self.year, self.month);
         let (py, pm) = if self.month == 1 { (self.year - 1, 12) } else { (self.year, self.month - 1) };
         let prev_n = days_in(py, pm);
-        let rh = CELL - 4.0;
+        let (ny, nm) = if self.month == 12 { (self.year + 1, 1) } else { (self.year, self.month + 1) };
+        let rh = if self.show_lunar { CELL + 4.0 } else { CELL - 4.0 };
         for cell in 0..42 {
             let (col, row) = (cell % 7, cell / 7);
             let d = cell - first + 1;
-            let (num, inside) = if d < 1 {
-                (prev_n + d, false)
+            let (cy_y, cm_m, num, inside) = if d < 1 {
+                (py, pm, prev_n + d, false)
             } else if d > n {
-                (d - n, false)
+                (ny, nm, d - n, false)
             } else {
-                (d, true)
+                (self.year, self.month, d, true)
             };
             let (cx, cy) = (col as f32 * CELL + CELL / 2.0, y + row as f32 * rh + rh / 2.0);
             let is_today = inside && (self.year, self.month, d) == (ty, tm, td);
+            let rad = if self.show_lunar { 15.5 } else { 13.0 };
             if is_today {
-                ui.circle(cx, cy, 13.0, ACCENT4);
+                ui.circle(cx, cy, rad, ACCENT4);
             } else if self.festive && inside && self.month == 12 && d == 25 {
-                ui.circle(cx, cy, 13.0, XMAS_RED);
+                ui.circle(cx, cy, rad, XMAS_RED);
             }
             let s = num.to_string();
             let c = if is_today || (self.festive && inside && self.month == 12 && d == 25) {
@@ -166,8 +176,25 @@ impl Content for CalFly {
             } else {
                 white(0xE6)
             };
-            let sw = ui.text_w(&s, 12.5, if is_today { 600 } else { 400 });
-            ui.text_mid(cx - sw / 2.0, cy, &s, 12.5, if is_today { 600 } else { 400 }, c, 0.0);
+            let num_y = if self.show_lunar { cy - 4.5 } else { cy };
+            let sw = ui.text_w(&s, 12.0, if is_today { 600 } else { 400 });
+            ui.text_mid(cx - sw / 2.0, num_y, &s, 12.0, if is_today { 600 } else { 400 }, c, 0.0);
+            if self.show_lunar {
+                if let Some(lun) = crate::lunar::from_solar(cy_y, cm_m as u8, num as u8) {
+                    let lt = lun.cell();
+                    let lc = if is_today {
+                        white(0xE8)
+                    } else if !inside {
+                        white(0x36)
+                    } else if lun.day == 1 {
+                        ACCENT4
+                    } else {
+                        white(0x78)
+                    };
+                    let lw = ui.text_w(&lt, 8.5, 400);
+                    ui.text_mid(cx - lw / 2.0, cy + 7.5, &lt, 8.5, 400, lc, 0.0);
+                }
+            }
         }
         y += 6.0 * rh + 6.0;
 
