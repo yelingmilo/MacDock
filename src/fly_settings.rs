@@ -57,6 +57,14 @@ pub enum Key {
     /// index into config::TINT_COLORS
     DockTintColor,
     DockTintStrength,
+    DockIconShadow,
+    DockShadowDepth,
+    DockIconReflection,
+    DockReflectionOpacity,
+    LaunchpadTintColor,
+    LaunchpadDim,
+    LaunchpadBlur,
+    LaunchpadAurora,
     /// the gap between the dock and the bottom of the screen, in DIPs
     DockGap,
     /// 0 auto, 1 English, 2 Indonesian, 3 Simplified Chinese
@@ -106,11 +114,13 @@ const ISLAND_STYLE_NAMES: [&str; 2] = ["Pill", "Notch"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
 const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 6] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WallpaperInterval, Key::IslandStyle];
+const CHOICES: [Key; 7] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WallpaperInterval, Key::IslandStyle, Key::LaunchpadTintColor];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
 const TINT_CUSTOM: usize = 5;
+/// Launchpad tint swatches: 0 = Default/None, 1..=5 = preset colours, 6 = Custom picker
+const LP_TINT_CUSTOM: usize = 6;
 /// A picked colour travels as a value: CUSTOM_RGB + 0xRRGGBB
 const CUSTOM_RGB: f64 = 1000.0;
 
@@ -203,6 +213,54 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.dock_tint_strength = s;
             return changed;
         }
+        Key::DockIconShadow => Some(&mut c.dock_icon_shadow),
+        Key::DockShadowDepth => {
+            let s = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
+            let changed = c.dock_shadow_depth != s;
+            c.dock_shadow_depth = s;
+            return changed;
+        }
+        Key::DockIconReflection => Some(&mut c.dock_icon_reflection),
+        Key::DockReflectionOpacity => {
+            let s = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
+            let changed = c.dock_reflection_opacity != s;
+            c.dock_reflection_opacity = s;
+            return changed;
+        }
+        Key::LaunchpadTintColor => {
+            let s = if v >= CUSTOM_RGB {
+                format!("#{:06X}", (v - CUSTOM_RGB).round() as u32 & 0xFF_FFFF)
+            } else {
+                let idx = v.round() as usize;
+                if idx == 0 {
+                    String::new()
+                } else if idx <= config::TINT_COLORS.len() {
+                    let (r, g, b) = config::TINT_COLORS[idx - 1].1;
+                    format!("#{:02X}{:02X}{:02X}", r, g, b)
+                } else {
+                    return false;
+                }
+            };
+            let changed = c.launchpad_tint_color != s;
+            c.launchpad_tint_color = s;
+            if !c.launchpad_tint_color.is_empty() && c.launchpad_dim < 0.05 {
+                c.launchpad_dim = 0.35;
+            }
+            return changed;
+        }
+        Key::LaunchpadDim => {
+            let s = ((v * 20.0).round() / 20.0).clamp(0.0, 0.85);
+            let changed = c.launchpad_dim != s;
+            c.launchpad_dim = s;
+            return changed;
+        }
+        Key::LaunchpadBlur => {
+            let s = ((v * 20.0).round() / 20.0).clamp(0.0, 2.0);
+            let changed = c.launchpad_blur != s;
+            c.launchpad_blur = s;
+            return changed;
+        }
+        Key::LaunchpadAurora => Some(&mut c.launchpad_aurora),
         Key::WallpaperInterval => {
             // the minutes live in the config, so the option order here is free to change
             let interval = INTERVALS[(v.round() as usize).min(INTERVALS.len() - 1)];
@@ -377,11 +435,19 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
             ];
             if c.dock_tint == "color" { glass.push(Row::Swatches(Key::DockTintColor, "Tint colour")); }
             if c.dock_tint != "none" { glass.push(Row::Slider(Key::DockTintStrength, "Tint strength", 0.0, 1.0)); }
+            glass.push(Row::Switch(Key::DockIconShadow, "Dock icon shadow"));
+            if c.dock_icon_shadow { glass.push(Row::Slider(Key::DockShadowDepth, "Icon shadow depth", 0.0, 1.0)); }
+            glass.push(Row::Switch(Key::DockIconReflection, "Dock icon reflection"));
+            if c.dock_icon_reflection { glass.push(Row::Slider(Key::DockReflectionOpacity, "Icon reflection brightness", 0.0, 1.0)); }
             v.push(("Glass", glass));
-            v.push(("", vec![
-                Row::Dropdown(Key::InterfaceFont),
+            v.push(("", vec![Row::Dropdown(Key::InterfaceFont)]));
+            v.push(("Launchpad", vec![
                 Row::Choice(Key::LaunchpadStyle, "All apps", &STYLE_NAMES),
                 Row::Switch(Key::LaunchpadHideTools, "Hide system tools in Launchpad"),
+                Row::Swatches(Key::LaunchpadTintColor, "Background colour"),
+                Row::Slider(Key::LaunchpadDim, "Background opacity", 0.0, 0.85),
+                Row::Slider(Key::LaunchpadBlur, "Background blur", 0.0, 2.0),
+                Row::Switch(Key::LaunchpadAurora, "Aurora glow"),
             ]));
             let mut xmas = vec![Row::Choice(Key::Seasonal, "Christmas theme", &SEASON_NAMES)];
             if c.seasonal != "off" { xmas.push(Row::Switch(Key::Snow, "Snow in the menu bar")); }
@@ -591,7 +657,8 @@ impl Settings {
             }
             Key::GenieMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
             Key::MagnifySpeed | Key::HideSpeed => format!("{v:.2}×"),
-            Key::DockTintStrength => format!("{:.0}%", v * 100.0),
+            Key::DockTintStrength | Key::DockShadowDepth | Key::DockReflectionOpacity | Key::LaunchpadDim => format!("{:.0}%", v * 100.0),
+            Key::LaunchpadBlur => format!("{:.0}%", v * 50.0),
             _ => String::new(),
         }
     }
@@ -601,6 +668,7 @@ impl Settings {
         let mut every = Config::default();
         (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
         (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
+        (every.dock_icon_shadow, every.dock_icon_reflection) = (true, true);
         (0..PANES.len()).flat_map(|p| pane_groups(p, &every, None)).flat_map(|(_, rows)| rows).find_map(|r| match r {
             Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
             _ => None,
@@ -719,17 +787,27 @@ impl Settings {
                     ui.text_mid(x + INSET, cy, t(label), 13.0, 400, white(0xEB), 0.0);
                     let row = CHOICES.iter().position(|&key| key == k).unwrap() as u32;
                     let cur = self.value(k).round() as usize;
-                    let custom = config::tint_rgb(&self.cfg.dock_tint_color).filter(|_| cur == TINT_CUSTOM);
+                    let is_lp = k == Key::LaunchpadTintColor;
+                    let custom = if is_lp {
+                        let rgb = config::parse_hex_rgb(&self.cfg.launchpad_tint_color);
+                        (cur == LP_TINT_CUSTOM && rgb != (0, 0, 0)).then_some(rgb)
+                    } else {
+                        config::tint_rgb(&self.cfg.dock_tint_color).filter(|_| cur == TINT_CUSTOM)
+                    };
                     const R: f32 = 9.0;
                     const STEP: f32 = 28.0;
-                    let n = TINT_COLOR_NAMES.len();
+                    let n = if is_lp { LP_TINT_CUSTOM + 1 } else { TINT_COLOR_NAMES.len() };
                     let x0 = x + w - INSET - R - (n - 1) as f32 * STEP;
                     for j in 0..n {
                         let cx = x0 + j as f32 * STEP;
                         let hov = ui.hit(ID_CHOICE + 10 * row + j as u32, cx - R - 3.0, cy - R - 3.0, 2.0 * R + 6.0, 2.0 * R + 6.0);
                         if hov || j == cur { ui.circle(cx, cy, R + 3.0, white(if j == cur { 0xD0 } else { 0x40 })); }
-                        if j < config::TINT_COLORS.len() {
-                            let (r, g, b) = config::TINT_COLORS[j].1;
+                        if is_lp && j == 0 {
+                            ui.circle(cx, cy, R, (110, 114, 122, 255));
+                            ui.line(cx - 5.0, cy + 5.0, cx + 5.0, cy - 5.0, 1.5, white(0xEB));
+                        } else if (!is_lp && j < config::TINT_COLORS.len()) || (is_lp && j <= config::TINT_COLORS.len()) {
+                            let idx = if is_lp { j - 1 } else { j };
+                            let (r, g, b) = config::TINT_COLORS[idx].1;
                             ui.circle(cx, cy, R, (r, g, b, 255));
                         } else if let Some((r, g, b)) = custom {
                             ui.circle(cx, cy, R, (r, g, b, 255));
@@ -741,7 +819,7 @@ impl Settings {
                             }
                             ui.glyph(cx, cy, '\u{E710}', 8.0, white(0xFF));
                         }
-                        if j == cur { ui.circle(cx, cy, 3.0, white(0xFF)); }
+                        if j == cur && !(is_lp && j == 0) { ui.circle(cx, cy, 3.0, white(0xFF)); }
                     }
                     ry += CHOICE_H;
                 }
@@ -778,6 +856,22 @@ fn value_of(c: &Config, k: Key) -> f64 {
         // a #RRGGBB from config.json highlights none of the named ones
         Key::DockTintColor => config::TINT_COLORS.iter().position(|(n, _)| n.eq_ignore_ascii_case(&c.dock_tint_color)).map_or(TINT_CUSTOM as f64, |i| i as f64),
         Key::DockTintStrength => c.dock_tint_strength,
+        Key::DockIconShadow => b(c.dock_icon_shadow),
+        Key::DockShadowDepth => c.dock_shadow_depth,
+        Key::DockIconReflection => b(c.dock_icon_reflection),
+        Key::DockReflectionOpacity => c.dock_reflection_opacity,
+        Key::LaunchpadTintColor => {
+            if c.launchpad_tint_color.is_empty() {
+                0.0
+            } else {
+                let rgb = config::parse_hex_rgb(&c.launchpad_tint_color);
+                config::TINT_COLORS.iter().position(|(_, c_rgb)| *c_rgb == rgb)
+                    .map_or(LP_TINT_CUSTOM as f64, |i| (i + 1) as f64)
+            }
+        }
+        Key::LaunchpadDim => c.launchpad_dim,
+        Key::LaunchpadBlur => c.launchpad_blur,
+        Key::LaunchpadAurora => b(c.launchpad_aurora),
         Key::DockGap => c.dock_gap,
         Key::Snow => b(c.snow),
         Key::AutoHide => b(c.auto_hide),
@@ -825,12 +919,13 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 52] = [
+const ALL: [Key; 60] = [
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::AutoHideWhenMaximized, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Power, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::WinSpotlight, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
-    Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::MenuBarSolid,
+    Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockIconShadow, Key::DockShadowDepth, Key::DockIconReflection, Key::DockReflectionOpacity,
+    Key::LaunchpadTintColor, Key::LaunchpadDim, Key::LaunchpadBlur, Key::LaunchpadAurora, Key::DockGap, Key::MenuBarSolid,
     Key::WallpaperEnabled, Key::WallpaperShuffle, Key::WallpaperForceOverride, Key::WallpaperInterval,
     Key::LaunchpadHideTools, Key::DynamicIsland, Key::IslandStyle,
     Key::MenuBarAutoHide, Key::LaunchTransition, Key::MiddleClickScreenshot, Key::HideDesktopIcons,
@@ -1133,6 +1228,14 @@ impl Content for Settings {
             _ if id == ID_CHOICE + 10 * CHOICES.iter().position(|&k| k == Key::DockTintColor).unwrap() as u32 + TINT_CUSTOM as u32 => {
                 if let Some(rgb) = pick_colour(owner, config::tint_rgb(&self.cfg.dock_tint_color).unwrap_or((10, 132, 255))) {
                     self.set(Key::DockTintColor, CUSTOM_RGB + ((rgb.0 as u32) << 16 | (rgb.1 as u32) << 8 | rgb.2 as u32) as f64, true);
+                }
+                return Cmd::None;
+            }
+            _ if id == ID_CHOICE + 10 * CHOICES.iter().position(|&k| k == Key::LaunchpadTintColor).unwrap() as u32 + LP_TINT_CUSTOM as u32 => {
+                let cur_rgb = config::parse_hex_rgb(&self.cfg.launchpad_tint_color);
+                let init = if cur_rgb == (0, 0, 0) { (24, 59, 107) } else { cur_rgb };
+                if let Some(rgb) = pick_colour(owner, init) {
+                    self.set(Key::LaunchpadTintColor, CUSTOM_RGB + ((rgb.0 as u32) << 16 | (rgb.1 as u32) << 8 | rgb.2 as u32) as f64, true);
                 }
                 return Cmd::None;
             }

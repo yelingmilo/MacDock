@@ -740,7 +740,9 @@ impl Dock {
             self.drawn.clear();
             self.wake();
         }
-        if (&old.dock_tint, &old.dock_tint_color, old.dock_tint_strength) != (&self.cfg.dock_tint, &self.cfg.dock_tint_color, self.cfg.dock_tint_strength) {
+        if (&old.dock_tint, &old.dock_tint_color, old.dock_tint_strength, old.dock_icon_shadow, old.dock_shadow_depth, old.dock_icon_reflection, old.dock_reflection_opacity)
+            != (&self.cfg.dock_tint, &self.cfg.dock_tint_color, self.cfg.dock_tint_strength, self.cfg.dock_icon_shadow, self.cfg.dock_shadow_depth, self.cfg.dock_icon_reflection, self.cfg.dock_reflection_opacity)
+        {
             self.drawn.clear();
             self.wake();
         }

@@ -155,7 +155,16 @@ pub fn wallpaper(fw: u32, fh: u32) -> Option<Pixmap> {
 pub fn wallpaper_on(mon: Option<RECT>, fw: u32, fh: u32) -> Option<Pixmap> {
     let mon = mon.unwrap_or_else(|| crate::display::Display::primary().rect);
     if let Some(p) = desktop_shot().and_then(|(src, at)| {
-        let r = RECT { left: mon.left - at.left, top: mon.top - at.top, right: mon.right - at.left, bottom: mon.bottom - at.top };
+        let (mut sw, mut sh) = (0u32, 0u32);
+        unsafe { src.GetSize(&mut sw, &mut sh).ok()? };
+        let sx = sw as f64 / (at.right - at.left).max(1) as f64;
+        let sy = sh as f64 / (at.bottom - at.top).max(1) as f64;
+        let r = RECT {
+            left: ((mon.left - at.left) as f64 * sx).floor() as i32,
+            top: ((mon.top - at.top) as f64 * sy).floor() as i32,
+            right: ((mon.right - at.left) as f64 * sx).ceil() as i32,
+            bottom: ((mon.bottom - at.top) as f64 * sy).ceil() as i32,
+        };
         fill_from(&src, Some(r), fw, fh)
     }) {
         return Some(p);
@@ -220,21 +229,26 @@ pub fn forget_desktop() {
 fn desktop_shot() -> Option<(IWICBitmapSource, RECT)> {
     let mut cache = DESKTOP_SHOT.lock().ok()?;
     if let Some((t, b, r)) = cache.as_ref() {
-        if t.elapsed() < std::time::Duration::from_secs(2) {
+        if t.elapsed() < std::time::Duration::from_millis(1200) {
             return Some((b.0.cast().ok()?, *r));
         }
     }
     let (bmp, r) = render_desktop()?;
     let at = std::time::Instant::now();
     *cache = Some((at, SendBitmap(bmp.clone()), r));
-    // only the burst of asks after one wallpaper change shares it, so it need not stay (16-28 MB on a big screen)
+    // Short-lived cache (~1.5 MB downsampled) so startup/refresh bursts share it and release immediately.
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let mut dropped = false;
         if let Ok(mut c) = DESKTOP_SHOT.lock() {
             if c.as_ref().is_some_and(|(t, ..)| *t == at) {
                 *c = None;
+                dropped = true;
             }
+        }
+        if dropped {
+            trim_working_set_now();
         }
     });
     Some((bmp.cast().ok()?, r))
@@ -284,12 +298,47 @@ fn render_desktop() -> Option<(IWICBitmap, RECT)> {
             let old = SelectObject(dc, bm);
             // PW_RENDERFULLCONTENT: what DWM shows, DirectComposition content and child windows included
             let ok = PrintWindow(host, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
             let res = ok.then(|| {
-                // the desktop is opaque; GDI leaves alpha at 0
-                px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                // Downsample immediately to <= 960 px wide (~1.6 MB) before creating the WIC bitmap
+                // so a 2K/4K desktop capture never holds 16-33 MB in RAM.
+                let uw = w as usize;
+                let uh = h as usize;
+                let scale = (uw.max(uh).div_ceil(960)).max(1);
+                let sw = (uw / scale).max(1);
+                let sh = (uh / scale).max(1);
+                let mut small = vec![0u8; sw * sh * 4];
+                if scale == 1 {
+                    small.copy_from_slice(px);
+                    small.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                } else {
+                    for sy in 0..sh {
+                        let y0 = sy * scale;
+                        let y1 = (y0 + scale).min(uh);
+                        for sx in 0..sw {
+                            let x0 = sx * scale;
+                            let x1 = (x0 + scale).min(uw);
+                            let (mut b, mut g, mut r_acc, mut n) = (0u32, 0u32, 0u32, 0u32);
+                            for yy in y0..y1 {
+                                let row = yy * uw * 4;
+                                for xx in x0..x1 {
+                                    let idx = row + xx * 4;
+                                    b += px[idx] as u32;
+                                    g += px[idx + 1] as u32;
+                                    r_acc += px[idx + 2] as u32;
+                                    n += 1;
+                                }
+                            }
+                            let dst = (sy * sw + sx) * 4;
+                            small[dst] = (b / n) as u8;
+                            small[dst + 1] = (g / n) as u8;
+                            small[dst + 2] = (r_acc / n) as u8;
+                            small[dst + 3] = 255;
+                        }
+                    }
+                }
                 let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-                f.CreateBitmapFromMemory(w as u32, h as u32, &GUID_WICPixelFormat32bppBGRA, (w * 4) as u32, px).ok()
+                f.CreateBitmapFromMemory(sw as u32, sh as u32, &GUID_WICPixelFormat32bppBGRA, (sw * 4) as u32, &small).ok()
             }).flatten();
             SelectObject(dc, old);
             let _ = DeleteObject(bm);
@@ -297,6 +346,7 @@ fn render_desktop() -> Option<(IWICBitmap, RECT)> {
         });
         let _ = DeleteDC(dc);
         ReleaseDC(None, sdc);
+        trim_working_set_now();
         Some((out?, r))
     }
 }
@@ -1160,7 +1210,7 @@ pub fn trim_working_set() {
 
 /// Immediately reclaim working set after closing a heavy popup (Launchpad / Apps / Screenshot).
 pub fn trim_working_set_now() {
-    trim_working_set_min(1_200);
+    trim_working_set_min(1_000);
 }
 
 fn icon_cache_path(parsing: &str, max_px: u32) -> Option<String> {

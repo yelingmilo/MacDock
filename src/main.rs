@@ -627,6 +627,15 @@ impl App {
                     Key::LaunchpadHideTools => {
                         launchpad::set_hide_tools(c.launchpad_hide_tools);
                     }
+                    Key::LaunchpadTintColor | Key::LaunchpadDim | Key::LaunchpadBlur | Key::LaunchpadAurora => {
+                        flyout::set_backdrop_cfg(flyout::BackdropCfg {
+                            blur: c.launchpad_blur as f32,
+                            dim: (c.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            vibrancy: c.launchpad_vibrancy as f32,
+                            aurora: c.launchpad_aurora,
+                            tint: config::parse_hex_rgb(&c.launchpad_tint_color),
+                        });
+                    }
                     Key::DynamicIsland => {
                         if c.dynamic_island && self.island.is_none() {
                             let mut isl = island::Island::new(island::create_window(), c.island_style.clone(), c.menu_bar && !c.menu_bar_auto_hide, c.reduce_motion);
@@ -1261,6 +1270,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     if let Some(g) = app.genie.as_mut() {
         g.start();
     }
+    // Reclaim one-time startup pages (WIC/COM/icon decode) once initial paint settles so RSS stays < 20 MB.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        gfx::trim_working_set_now();
+    });
     let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART]
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })

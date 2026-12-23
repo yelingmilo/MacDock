@@ -53,6 +53,7 @@ const ID_MORE: u32 = 2;
 const ID_BACKDROP: u32 = 3;
 const ID_SWITCH_CLASSIC: u32 = 4;
 const ID_COLOR_BASE: u32 = 9000; // 9000..9008 background color swatches
+const ID_SL_DIM: u32 = 9010;
 const ID_CHIP_ALL: u32 = 9;
 const ID_CHIP: u32 = 10; // 10..49 the category chips
 const ID_RECENT: u32 = 50; // 50..99 frequently used apps in the left panel
@@ -98,6 +99,7 @@ pub struct Apps {
     motion: bool,
     bp_open: bool,
     bp_tint: (u8, u8, u8),
+    bp_dim: f64,
 }
 
 impl Apps {
@@ -107,6 +109,7 @@ impl Apps {
         a.fit_work_area(area, dpi);
         let cfg = crate::config::Config::load();
         a.bp_tint = crate::config::parse_hex_rgb(&cfg.launchpad_tint_color);
+        a.bp_dim = cfg.launchpad_dim.clamp(0.0, 0.85);
         a.pick_up();
         refresh();
         a
@@ -118,7 +121,7 @@ impl Apps {
             apps, cat_of: Vec::new(), cats: Vec::new(), recent_specs, query: String::new(), cat: None, recent: Vec::new(),
             shown: Vec::new(), sel: 0, kb: false, scroll: 0.0, target: 0.0, max_scroll: 0.0, chip_scroll: 0.0,
             chip_max: 0.0, over_chips: false, touch: None, focus: true, focus_t: 1.0, blink: Instant::now(),
-            changed: None, last_tick: None, motion, bp_open: false, bp_tint: (0, 0, 0),
+            changed: None, last_tick: None, motion, bp_open: false, bp_tint: (0, 0, 0), bp_dim: 0.40,
         }
     }
 
@@ -323,7 +326,7 @@ impl Apps {
     fn draw_color_popover(&self, ui: &mut Ui) {
         let zh = crate::i18n::is_zh();
         let pw = 236.0;
-        let ph = 114.0;
+        let ph = 156.0;
         let px = (ui.w - pw).max(0.0);
         let py = 32.0;
         ui.fill(px, py, pw, ph, 12.0, (24, 26, 32, 244));
@@ -356,10 +359,32 @@ impl Apps {
                 ui.outline(sx - 2.0, sw_y - 2.0, sw_sz + 4.0, sw_sz + 4.0, (sw_sz + 4.0) / 2.0, if active { 1.8 } else { 1.0 }, (255, 255, 255, if active { 255 } else { 180 }));
             }
         }
-        let btn_y = py + 70.0;
+        let dim_y = py + 68.0;
+        ui.text_mid(lx, dim_y, if zh { "背景不透明度" } else { "Background Opacity" }, 11.5, 500, (235, 235, 235, 255), iw - 42.0);
+        let pct = format!("{:.0}%", self.bp_dim * 100.0);
+        let pw_txt = ui.text_w(&pct, 11.0, 500);
+        ui.text_mid(lx + iw - pw_txt, dim_y, &pct, 11.0, 500, (190, 195, 205, 255), 0.0);
+        crate::fly_settings::slider(ui, ID_SL_DIM, lx, py + 82.0, iw, (self.bp_dim / 0.85).clamp(0.0, 1.0) as f32);
+        let btn_y = py + 114.0;
         let hov_sw = ui.hit(ID_SWITCH_CLASSIC, lx, btn_y, iw, 28.0);
         ui.fill(lx, btn_y, iw, 28.0, 8.0, (255, 255, 255, if hov_sw { 48 } else { 26 }));
         ui.text_mid(lx + 10.0, btn_y + 14.0, if zh { "切换为全屏启动台模式" } else { "Switch to Full-Screen Launchpad" }, 11.5, 500, (242, 242, 242, 255), iw - 20.0);
+    }
+
+    fn set_dim(&mut self, fx: f32, save: bool) {
+        self.bp_dim = (((fx.clamp(0.0, 1.0) as f64 * 0.85) * 20.0).round() / 20.0).clamp(0.0, 0.85);
+        if save {
+            let mut cfg = crate::config::Config::load();
+            cfg.launchpad_dim = self.bp_dim;
+            cfg.save();
+            crate::flyout::set_backdrop_cfg(crate::flyout::BackdropCfg {
+                blur: cfg.launchpad_blur as f32,
+                dim: (cfg.launchpad_dim.clamp(0.0, 1.0) * 255.0).round() as u8,
+                vibrancy: cfg.launchpad_vibrancy as f32,
+                aurora: cfg.launchpad_aurora,
+                tint: self.bp_tint,
+            });
+        }
     }
 
 
@@ -589,12 +614,16 @@ impl Content for Apps {
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
+        let dim_f = (self.bp_dim / 0.85).clamp(0.0, 1.0);
         let tint = if self.bp_tint != (0, 0, 0) {
-            (self.bp_tint.2, self.bp_tint.1, self.bp_tint.0, 226)
+            let a = (95.0 + dim_f * 155.0).round() as u8;
+            (self.bp_tint.2, self.bp_tint.1, self.bp_tint.0, a)
         } else if self.dark {
-            (24, 27, 32, 202)
+            let a = (90.0 + dim_f * 155.0).round() as u8;
+            (24, 27, 32, a)
         } else {
-            (248, 249, 252, 222)
+            let a = (115.0 + dim_f * 135.0).round() as u8;
+            (248, 249, 252, a)
         };
         if self.bp_tint != (0, 0, 0) {
             let luma = (self.bp_tint.0 as u32 * 299 + self.bp_tint.1 as u32 * 587 + self.bp_tint.2 as u32 * 114) / 1000;
@@ -615,6 +644,24 @@ impl Content for Apps {
         self.over_chips = id.is_some_and(|i| i == ID_CHIP_ALL || (ID_CHIP..ID_RECENT).contains(&i));
     }
 
+    fn press(&mut self, id: u32, fx: f32) {
+        if id == ID_SL_DIM {
+            self.set_dim(fx, false);
+        }
+    }
+
+    fn drag(&mut self, id: u32, fx: f32) {
+        if id == ID_SL_DIM {
+            self.set_dim(fx, false);
+        }
+    }
+
+    fn release(&mut self, id: u32, fx: f32) {
+        if id == ID_SL_DIM {
+            self.set_dim(fx, true);
+        }
+    }
+
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
         match id {
             ID_SEARCH => {
@@ -626,6 +673,7 @@ impl Content for Apps {
                 self.bp_open = !self.bp_open;
                 Cmd::None
             }
+            ID_SL_DIM => Cmd::None,
             ID_SWITCH_CLASSIC => {
                 let mut cfg = crate::config::Config::load();
                 cfg.launchpad_style = "classic".into();
@@ -652,8 +700,9 @@ impl Content for Apps {
                 } else {
                     format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
                 };
-                if rgb != (0, 0, 0) && cfg.launchpad_dim < 0.35 {
+                if rgb != (0, 0, 0) && cfg.launchpad_dim < 0.15 {
                     cfg.launchpad_dim = 0.40;
+                    self.bp_dim = 0.40;
                 }
                 cfg.save();
                 crate::flyout::set_backdrop_cfg(crate::flyout::BackdropCfg {
