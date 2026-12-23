@@ -24,6 +24,8 @@ const ID_SL_VIBRANCY: u32 = 30;
 const ID_SL_BOUNCE: u32 = 31;
 const ID_TOG_GLOW: u32 = 32;
 const ID_TOG_ADAPTIVE: u32 = 33;
+const ID_TOG_REFLECTION: u32 = 34;
+const ID_SL_REFLECTION: u32 = 35;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -250,6 +252,25 @@ impl Content for BeautifyFly {
                     if zh { "自动跟随系统深浅色玻璃" } else { "Auto-adapt to system theme" },
                     self.cfg.dock_tint == "auto",
                 );
+                y = self.draw_toggle(
+                    ui,
+                    ID_TOG_REFLECTION,
+                    y,
+                    w,
+                    if zh { "程序坞图标玻璃倒影" } else { "Dock Icon Reflection" },
+                    self.cfg.dock_icon_reflection,
+                );
+                if self.cfg.dock_icon_reflection {
+                    y = self.draw_slider(
+                        ui,
+                        ID_SL_REFLECTION,
+                        y + 2.0,
+                        w,
+                        if zh { "倒影通透强度" } else { "Reflection Strength" },
+                        &format!("{:.0}%", (self.cfg.dock_reflection_opacity / 0.85 * 100.0).clamp(0.0, 100.0)),
+                        (self.cfg.dock_reflection_opacity as f32 / 0.85).clamp(0.0, 1.0),
+                    );
+                }
             }
         }
 
@@ -265,6 +286,8 @@ impl Content for BeautifyFly {
                 self.cfg.apply_dock_preset("clear");
                 self.cfg.dock_bounce_power = 1.0;
                 self.cfg.dock_hover_glow = true;
+                self.cfg.dock_icon_reflection = true;
+                self.cfg.dock_reflection_opacity = 0.38;
                 self.emit();
             }
             id if (ID_PRESET_BASE..ID_PRESET_BASE + 5).contains(&id) => {
@@ -322,6 +345,14 @@ impl Content for BeautifyFly {
                 };
                 self.emit();
             }
+            ID_TOG_REFLECTION => {
+                self.cfg.dock_icon_reflection = !self.cfg.dock_icon_reflection;
+                self.emit();
+            }
+            ID_SL_REFLECTION => {
+                self.cfg.dock_reflection_opacity = (fx * 0.85 * 20.0).round() / 20.0;
+                self.emit();
+            }
             _ => {}
         }
         Cmd::None
@@ -338,6 +369,7 @@ impl Content for BeautifyFly {
                 | ID_SL_SHADOW
                 | ID_SL_VIBRANCY
                 | ID_SL_BOUNCE
+                | ID_SL_REFLECTION
         ) {
             let _ = self.click(id, fx);
         }

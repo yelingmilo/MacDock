@@ -2537,7 +2537,9 @@ impl Dock {
                 ^ ((self.cfg.dock_radius.to_bits() as u64) << 40)
                 ^ ((self.cfg.dock_shadow_depth.to_bits() as u64) << 48)
                 ^ ((self.cfg.dock_bounce_power.to_bits() as u64) << 12)
-                ^ ((self.cfg.dock_hover_glow as u64) << 20),
+                ^ ((self.cfg.dock_hover_glow as u64) << 20)
+                ^ ((self.cfg.dock_icon_reflection as u64) << 21)
+                ^ ((self.cfg.dock_reflection_opacity.to_bits() as u64) << 28),
         );
         k.push(self.backdrop_gen); // last: a frame differing only here redraws just the glass
         k
@@ -2894,6 +2896,47 @@ impl Dock {
                 }
             }
             if let Some(ic) = &it.icon {
+                // Translucent glass-shelf reflection beneath each dock icon (0 resident RAM)
+                if self.cfg.dock_icon_reflection && self.cfg.dock_reflection_opacity > 0.01 && opacity > 0.05 && !unclipped {
+                    let bounce_fade = (1.0 - bounce / (b * 0.65).max(1.0)).clamp(0.0, 1.0);
+                    let refl_alpha = (self.cfg.dock_reflection_opacity.clamp(0.0, 0.85) * opacity * bounce_fade) as f32;
+                    let refl_y = plate_bottom - PAD + bounce * 0.18 + 0.4;
+                    let avail_h = (plate_bottom - 1.2 - refl_y).max(0.0);
+                    if refl_alpha > 0.01 && avail_h > 1.5 && ic.width() > 0 && ic.height() > 0 {
+                        let persp_y = 0.78f64;
+                        let src_dip = (avail_h / persp_y).min(it.size * 0.42);
+                        let src_rows = ((src_dip / it.size) * ic.height() as f64)
+                            .ceil()
+                            .clamp(1.0, ic.height() as f64) as u32;
+                        if let Some(mut refl_pm) = Pixmap::new(ic.width(), src_rows) {
+                            let iw = ic.width() as usize;
+                            let ih = ic.height() as usize;
+                            let src_data = ic.data();
+                            let dst_data = refl_pm.data_mut();
+                            let denom = src_rows as f32;
+                            for ry in 0..src_rows as usize {
+                                let sy = ih - 1 - ry;
+                                let t = (1.0 - (ry as f32 + 0.5) / denom).clamp(0.0, 1.0);
+                                let k = ((t * t * t.sqrt() * refl_alpha).clamp(0.0, 1.0) * 256.0).round() as u32;
+                                let s_row = &src_data[sy * iw * 4..(sy + 1) * iw * 4];
+                                let d_row = &mut dst_data[ry * iw * 4..(ry + 1) * iw * 4];
+                                for i in 0..iw * 4 {
+                                    d_row[i] = ((s_row[i] as u32 * k) >> 8) as u8;
+                                }
+                            }
+                            let s = (it.size / ic.height() as f64) as f32;
+                            let rtf = base
+                                .pre_translate(ix as f32, refl_y as f32)
+                                .pre_scale(s, s * persp_y as f32);
+                            let rpp = PixmapPaint {
+                                opacity: 1.0,
+                                quality: FilterQuality::Bilinear,
+                                ..Default::default()
+                            };
+                            pm.draw_pixmap(0, 0, refl_pm.as_ref(), &rpp, rtf, item_mask);
+                        }
+                    }
+                }
                 // Soft multi-layer drop shadow under each dock icon (scaled by DockShadowDepth, 0 extra RAM)
                 let sh_str = self.cfg.dock_shadow_depth.clamp(0.0, 2.0);
                 if sh_str > 0.05 && opacity > 0.05 {

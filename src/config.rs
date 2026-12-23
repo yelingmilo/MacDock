@@ -142,6 +142,8 @@ pub struct Config {
     pub dock_vibrancy: f64,
     pub dock_bounce_power: f64,
     pub dock_hover_glow: bool,
+    pub dock_icon_reflection: bool,
+    pub dock_reflection_opacity: f64,
     /// Keys we don't know (written by a newer build) survive a save.
     extra: Map<String, Value>,
 }
@@ -347,6 +349,8 @@ impl Default for Config {
             dock_vibrancy: 1.10,
             dock_bounce_power: 1.00,
             dock_hover_glow: true,
+            dock_icon_reflection: true,
+            dock_reflection_opacity: 0.38,
             wallpaper_enabled: false,
             wallpaper_source: String::new(),
             wallpaper_selected: Vec::new(),
@@ -434,6 +438,7 @@ impl Config {
         b("ShowLunar", &mut c.show_lunar);
         b("LaunchpadAurora", &mut c.launchpad_aurora);
         b("DockHoverGlow", &mut c.dock_hover_glow);
+        b("DockIconReflection", &mut c.dock_icon_reflection);
         if let Some(s) = v.remove("WallpaperSource").and_then(|x| x.as_str().map(String::from)) {
             c.wallpaper_source = s;
         }
@@ -469,6 +474,7 @@ impl Config {
         f("DockShadowDepth", &mut c.dock_shadow_depth, 0.0, 2.0);
         f("DockVibrancy", &mut c.dock_vibrancy, 0.5, 2.0);
         f("DockBouncePower", &mut c.dock_bounce_power, 0.0, 1.6);
+        f("DockReflectionOpacity", &mut c.dock_reflection_opacity, 0.0, 0.85);
         if let Some(n) = v.remove("DockBlurPasses").and_then(|x| x.as_u64()) {
             c.dock_blur_passes = (n as u32).clamp(0, 6);
         }
@@ -639,6 +645,8 @@ impl Config {
         m.insert("DockVibrancy".into(), json!(self.dock_vibrancy));
         m.insert("DockBouncePower".into(), json!(self.dock_bounce_power));
         m.insert("DockHoverGlow".into(), json!(self.dock_hover_glow));
+        m.insert("DockIconReflection".into(), json!(self.dock_icon_reflection));
+        m.insert("DockReflectionOpacity".into(), json!(self.dock_reflection_opacity));
         Value::Object(m)
     }
 
