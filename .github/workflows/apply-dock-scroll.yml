@@ -1,11 +1,12 @@
-name: Apply Dock Scroll Patch and Build
+name: Build MacDock Release
 
 on:
   push:
     branches: [master]
     paths:
-      - .github/workflows/apply-dock-scroll.yml
-      - dock-scroll.patch
+      - 'upgrade.p00'
+      - 'upgrade.p01'
+      - '.github/workflows/apply-dock-scroll.yml'
   workflow_dispatch:
 
 permissions:
@@ -15,50 +16,54 @@ jobs:
   apply-and-build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Apply dock-scroll.patch
-        shell: pwsh
+      - name: Apply upgrade patch
+        shell: bash
         run: |
-          if (Test-Path dock-scroll.patch) {
-            git apply --ignore-whitespace dock-scroll.patch
-          }
+          set -e
+          if [ -f upgrade.p00 ] && [ -f upgrade.p01 ]; then
+            cat upgrade.p00 upgrade.p01 | tr -d '\r\n' | base64 -d | gzip -d | git apply --ignore-whitespace
+          fi
 
-      - name: Install Rust (GNU)
+      - name: Install Rust GNU toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
         shell: pwsh
-        run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
-          rustup default stable-x86_64-pc-windows-gnu
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build release
         run: cargo build --release --locked
 
-      - name: Checksum
+      - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
           $hash = (Get-FileHash target\release\macdock.exe -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("$PWD\target\release\macdock.exe.sha256", "$hash  macdock.exe`n")
+          "$hash  macdock.exe" | Out-File -Encoding ascii target\release\macdock.exe.sha256
 
-      - name: Commit patched src/dock.rs and clean up patch
-        shell: pwsh
+      - name: Commit applied changes to master
+        shell: bash
         run: |
-          if (Test-Path dock-scroll.patch) {
-            git config user.name "yelingmilo"
-            git config user.email "42406151+yelingmilo@users.noreply.github.com"
-            git add src/dock.rs
-            git rm dock-scroll.patch
-            git commit -m "feat(dock): cap dock width and support wheel/drag horizontal scrolling"
+          set -e
+          git config user.name "yelingmilo"
+          git config user.email "42406151+yelingmilo@users.noreply.github.com"
+          if [ -f upgrade.p00 ] || [ -f upgrade.p01 ]; then
+            git add src/
+            git rm -f upgrade.p00 upgrade.p01
+            git commit -m "feat: apply MacDock upgrade (island telemetry, notifications, net speed, lunar, launchpad, pixpin screenshot, dock beautify)"
             git push origin HEAD:master
-          }
+          fi
 
-      - name: Upload built exe artifact
+      - name: Upload macdock.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: macdock-dock-scroll
+          name: macdock-upgrade
           path: |
             target/release/macdock.exe
             target/release/macdock.exe.sha256
