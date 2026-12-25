@@ -6,7 +6,7 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
-## [0.8.3] - 2026-12-25
+## [0.8.4] - 2026-12-25
 
 ### Added
 - **Dock Icon Soft Shadow & Luminous Glass Reflection**: Independent switches and real-time sliders for **Dock Icon Shadow / Shadow Depth** and **Dock Icon Reflection / Reflection Brightness** in both **MacDock Settings → Appearance** and the Dock right-click **Beautify Dock…** popover.

@@ -11,7 +11,7 @@
 
 <br>
 
-![Version](https://img.shields.io/badge/release-v0.8.3-0A84FF)
+![Version](https://img.shields.io/badge/release-v0.8.4-0A84FF)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)
 ![Win32](https://img.shields.io/badge/UI-Win32%20%2B%20Direct3D%2011-6E4FB8)
@@ -38,7 +38,7 @@
 
 ---
 
-## v0.8.3 核心亮点
+## v0.8.4 核心亮点
 
 | 模块 | 新增与优化内容 |
 | --- | --- |
