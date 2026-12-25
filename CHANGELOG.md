@@ -6,6 +6,24 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-25
+
+### Added
+- **Dock Icon Soft Shadow & Luminous Glass Reflection**: Independent switches and real-time sliders for **Dock Icon Shadow / Shadow Depth** and **Dock Icon Reflection / Reflection Brightness** in both **MacDock Settings → Appearance** and the Dock right-click **Beautify Dock…** popover.
+- **Launchpad & Apps Window Color + Opacity Controls**: Full background colour presets, custom Windows colour picker, background opacity (`0%–85%`), blur, and aurora glow controls inside **MacDock Settings → Appearance → Launchpad**, plus a quick palette & opacity popover right inside the Apps window header and full-screen Launchpad.
+- **Top Menu Bar Extras**: Real-time network speed monitor (`↑/↓`), built-in Notification Center flyout (with per-item dismiss, Clear All, and direct click-to-focus for WeChat/QQ/desktop apps), battery percentage rendered inside the battery icon, and Chinese lunar calendar & festival info in the Calendar flyout.
+- **Dynamic Island Telemetry & PixPin-Style Screenshot Tool**: Real-time system telemetry on Dynamic Island and an enhanced screenshot toolbar with localized Chinese hover tooltips and annotation tools.
+
+### Changed
+- **Ultra-Low Memory (< 20 MB) & Silky-Smooth Performance**:
+  - Downsample `desktop_shot()` directly to `<= 960 px` wide (~1.6 MB instead of 16–33 MB full-screen WIC bitmaps), eliminating the 30–40 MB startup and wallpaper-refresh RAM spikes while speeding up frost/glass scaling by 4–16×.
+  - Removed eager startup Launchpad backdrop pre-warming; build backdrop lazily at 1/2 resolution on open and immediately release buffers + trim working set on close and after startup settles.
+  - Moved notification SQLite unread-count queries off the UI thread onto a background worker, cached Dock clip masks, and reused zero-allocation scratch buffers for reflection rendering.
+
+### Fixed
+- **WeChat & Messaging Tray Popup Stability**: Prevented tray hover popups (such as WeChat's unread-message card) from vanishing when moving the pointer across adjacent tray icons or when the background-apps flyout closes—extended the popup grace window to 4.5 s and deferred `Shell_TrayWnd` teardown (`TaskbarCreated` broadcast) until the user finishes interacting with the popup or enters the app's main window.
+- Clicking a WeChat, QQ, or desktop app card in the Menu Bar Notification Center now directly restores and focuses the running app window instead of only opening Windows Action Center.
+
 ## [0.8.2] - 2026-12-19
 
 ### Added
