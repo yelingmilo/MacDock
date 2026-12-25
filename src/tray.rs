@@ -60,6 +60,50 @@ struct Host {
     hwnd: HWND,
     icons: Vec<Icon>,
     notify: isize, // the flyout to wake on changes
+    /// Deferred shutdown while an app's tray popup (e.g. WeChat unread-message card) is active:
+    /// (closed_at, last_cursor_seen_at, icon_hwnd)
+    closing: Option<(Instant, Instant, u32)>,
+}
+
+/// True if the mouse pointer is currently over any window owned by `icon_hwnd`'s process.
+pub fn cursor_on_same_process(icon_hwnd: u32) -> bool {
+    unsafe {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let under = WindowFromPoint(pt);
+        if under.0.is_null() {
+            return false;
+        }
+        let mut icon_pid = 0u32;
+        let mut under_pid = 0u32;
+        GetWindowThreadProcessId(HWND(icon_hwnd as usize as *mut _), Some(&mut icon_pid));
+        GetWindowThreadProcessId(under, Some(&mut under_pid));
+        icon_pid != 0 && icon_pid == under_pid
+    }
+}
+
+/// True if the foreground window is a large main window of `icon_hwnd`'s process (user already entered the app).
+fn foreground_is_main_window(icon_hwnd: u32) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut icon_pid = 0u32;
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(HWND(icon_hwnd as usize as *mut _), Some(&mut icon_pid));
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if icon_pid == 0 || icon_pid != fg_pid {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        (r.right - r.left) >= 500 && (r.bottom - r.top) >= 400
+    }
 }
 
 thread_local! {
@@ -119,6 +163,7 @@ pub fn start(notify: isize) -> bool {
             if let Ok(mut h) = h.try_borrow_mut() {
                 if let Some(h) = h.as_mut() {
                     h.notify = notify;
+                    h.closing = None;
                 }
             }
         });
@@ -134,7 +179,7 @@ pub fn start(notify: isize) -> bool {
         ) else {
             return false;
         };
-        HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify }));
+        HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify, closing: None }));
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(hwnd, TIMER_TOP, 500, None);
         broadcast();
@@ -149,6 +194,29 @@ pub fn stop() {
             let _ = DestroyWindow(h.hwnd);
         }
         broadcast(); // everything goes back to Explorer
+    }
+}
+
+/// Stop hosting, or defer teardown briefly when a tray app's popup (e.g. WeChat unread-message card)
+/// may still be open so broadcasting TaskbarCreated does not immediately dismiss it.
+pub fn stop_graceful(keep_hwnd: Option<u32>) {
+    let Some(kh) = keep_hwnd else {
+        stop();
+        return;
+    };
+    let now = Instant::now();
+    let deferred = HOST.with(|h| {
+        if let Ok(mut g) = h.try_borrow_mut() {
+            if let Some(host) = g.as_mut() {
+                host.notify = 0;
+                host.closing = Some((now, now, kh));
+                return true;
+            }
+        }
+        false
+    });
+    if !deferred {
+        stop();
     }
 }
 
@@ -307,7 +375,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 match cds.dwData {
                     1 => {
                         let ok = on_notify(host, bytes);
-                        if ok {
+                        if ok && host.notify != 0 {
                             let _ = PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
                         }
                         Some(LRESULT(ok as isize))
@@ -332,13 +400,27 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER => {
             let now = Instant::now();
+            let mut finish_close = false;
             HOST.with(|cell| {
                 if let Ok(mut host) = cell.try_borrow_mut() {
                     if let Some(host) = host.as_mut() {
                         host.icons.retain(|ic| !ic.deleted || ic.visible(now));
+                        if let Some((closed_at, last_seen, kh)) = host.closing {
+                            if foreground_is_main_window(kh) && closed_at.elapsed() >= Duration::from_millis(500) {
+                                finish_close = true;
+                            } else if cursor_on_same_process(kh) && closed_at.elapsed() < Duration::from_secs(12) {
+                                host.closing = Some((closed_at, now, kh));
+                            } else if last_seen.elapsed() >= Duration::from_millis(4500) || closed_at.elapsed() >= Duration::from_secs(12) {
+                                finish_close = true;
+                            }
+                        }
                     }
                 }
             });
+            if finish_close {
+                stop();
+                return LRESULT(0);
+            }
             // stay above Explorer's Shell_TrayWnd so Shell_NotifyIcon keeps finding us first
             let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -376,7 +458,7 @@ mod tests {
 
     #[test]
     fn transient_updates_keep_the_icon_cell() {
-        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0, closing: None };
         let mut packet = [0u8; 296];
         assert!(on_notify(&mut host, &packet)); // add
         host.icons[0].image = Pixmap::new(1, 1);

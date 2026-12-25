@@ -193,10 +193,83 @@ impl Content for NotifFly {
                 Cmd::None
             }
             id if id >= ID_ITEM_BASE => {
-                // Clicking a notification card opens Windows Action Center so user can jump straight to the app
+                let idx = (id - ID_ITEM_BASE) as usize;
+                if let Some(item) = self.items.get(idx) {
+                    if focus_notification_app(&item.app_id, &item.app_name) {
+                        return Cmd::Close;
+                    }
+                }
                 Cmd::Launch("ms-actioncenter:".into())
             }
             _ => Cmd::None,
         }
     }
+}
+
+/// Try to restore and focus a running top-level window matching the notification's app (e.g. WeChat, QQ).
+fn focus_notification_app(app_id: &str, app_name: &str) -> bool {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, EnumWindows, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let id_low = app_id.to_ascii_lowercase();
+    let name_low = app_name.to_ascii_lowercase();
+    let mut keys: Vec<String> = Vec::new();
+    if id_low.contains("wechat") || id_low.contains("weixin") || name_low.contains("微信") || name_low.contains("wechat") {
+        keys.push("wechat".into());
+        keys.push("weixin".into());
+    } else if id_low.contains("qq") || name_low == "qq" {
+        keys.push("qq.exe".into());
+    } else if !name_low.is_empty() {
+        keys.push(name_low);
+    }
+    if keys.is_empty() {
+        return false;
+    }
+
+    struct Ctx {
+        keys: Vec<String>,
+        shell: crate::shell::Shell,
+        found: Option<(HWND, u32)>,
+    }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if !IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+            return true.into();
+        }
+        let pid = crate::shell::window_pid(h);
+        if pid == 0 {
+            return true.into();
+        }
+        let Some(exe) = ctx.shell.process_info(pid).0 else {
+            return true.into();
+        };
+        let exe_low = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_ascii_lowercase();
+        if ctx.keys.iter().any(|k| exe_low.contains(k.as_str())) {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+            if IsIconic(h).as_bool() || (r.right - r.left >= 300 && r.bottom - r.top >= 200) {
+                ctx.found = Some((h, pid));
+                return false.into();
+            }
+        }
+        true.into()
+    }
+
+    let mut ctx = Ctx { keys, shell: crate::shell::Shell::default(), found: None };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
+        if let Some((h, pid)) = ctx.found {
+            let _ = AllowSetForegroundWindow(pid);
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(h, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(h);
+            return true;
+        }
+    }
+    false
 }
