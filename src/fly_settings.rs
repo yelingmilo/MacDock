@@ -50,6 +50,7 @@ pub enum Key {
     HideSpeed,
     ReduceMotion,
     LiveGlass,
+    DockGlassPlate,
     LaunchBounce,
     LaunchTransition,
     /// index into config::TINTS
@@ -213,6 +214,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.dock_tint_strength = s;
             return changed;
         }
+        Key::DockGlassPlate => Some(&mut c.dock_glass_plate),
         Key::DockIconShadow => Some(&mut c.dock_icon_shadow),
         Key::DockShadowDepth => {
             let s = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
@@ -429,12 +431,15 @@ fn pane_groups(p: usize, c: &Config, live: Option<&'static str>) -> Vec<(&'stati
         }
         1 => {
             let mut glass = vec![
-                Row::Switch(Key::LiveGlass, "Show windows through the glass"),
-                Row::Switch(Key::Tiles, "Icons on rounded tiles"),
-                Row::Choice(Key::DockTint, "Glass tint", &TINT_NAMES),
+                Row::Switch(Key::DockGlassPlate, "Show dock glass background"),
             ];
-            if c.dock_tint == "color" { glass.push(Row::Swatches(Key::DockTintColor, "Tint colour")); }
-            if c.dock_tint != "none" { glass.push(Row::Slider(Key::DockTintStrength, "Tint strength", 0.0, 1.0)); }
+            if c.dock_glass_plate {
+                glass.push(Row::Switch(Key::LiveGlass, "Show windows through the glass"));
+                glass.push(Row::Choice(Key::DockTint, "Glass tint", &TINT_NAMES));
+                if c.dock_tint == "color" { glass.push(Row::Swatches(Key::DockTintColor, "Tint colour")); }
+                if c.dock_tint != "none" { glass.push(Row::Slider(Key::DockTintStrength, "Tint strength", 0.0, 1.0)); }
+            }
+            glass.push(Row::Switch(Key::Tiles, "Icons on rounded tiles"));
             glass.push(Row::Switch(Key::DockIconShadow, "Dock icon shadow"));
             if c.dock_icon_shadow { glass.push(Row::Slider(Key::DockShadowDepth, "Icon shadow depth", 0.0, 1.0)); }
             glass.push(Row::Switch(Key::DockIconReflection, "Dock icon reflection"));
@@ -902,6 +907,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::Genie => b(c.genie),
         Key::ReduceMotion => b(c.reduce_motion),
         Key::LiveGlass => b(c.live_glass),
+        Key::DockGlassPlate => b(c.dock_glass_plate),
         Key::LaunchBounce => b(c.launch_bounce),
         Key::LaunchTransition => b(c.launch_transition),
         Key::WallpaperEnabled => b(c.wallpaper_enabled),
@@ -919,11 +925,11 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 60] = [
+const ALL: [Key; 61] = [
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::AutoHideWhenMaximized, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Power, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::WinSpotlight, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
-    Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
+    Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::DockGlassPlate, Key::LaunchBounce,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockIconShadow, Key::DockShadowDepth, Key::DockIconReflection, Key::DockReflectionOpacity,
     Key::LaunchpadTintColor, Key::LaunchpadDim, Key::LaunchpadBlur, Key::LaunchpadAurora, Key::DockGap, Key::MenuBarSolid,
     Key::WallpaperEnabled, Key::WallpaperShuffle, Key::WallpaperForceOverride, Key::WallpaperInterval,

@@ -142,6 +142,7 @@ pub struct Config {
     pub dock_vibrancy: f64,
     pub dock_bounce_power: f64,
     pub dock_hover_glow: bool,
+    pub dock_glass_plate: bool,
     pub dock_icon_shadow: bool,
     pub dock_icon_reflection: bool,
     pub dock_reflection_opacity: f64,
@@ -350,6 +351,7 @@ impl Default for Config {
             dock_vibrancy: 1.10,
             dock_bounce_power: 1.00,
             dock_hover_glow: true,
+            dock_glass_plate: true,
             dock_icon_shadow: true,
             dock_icon_reflection: true,
             dock_reflection_opacity: 0.62,
@@ -440,6 +442,7 @@ impl Config {
         b("ShowLunar", &mut c.show_lunar);
         b("LaunchpadAurora", &mut c.launchpad_aurora);
         b("DockHoverGlow", &mut c.dock_hover_glow);
+        b("DockGlassPlate", &mut c.dock_glass_plate);
         b("DockIconShadow", &mut c.dock_icon_shadow);
         b("DockIconReflection", &mut c.dock_icon_reflection);
         if let Some(s) = v.remove("WallpaperSource").and_then(|x| x.as_str().map(String::from)) {
@@ -648,6 +651,7 @@ impl Config {
         m.insert("DockVibrancy".into(), json!(self.dock_vibrancy));
         m.insert("DockBouncePower".into(), json!(self.dock_bounce_power));
         m.insert("DockHoverGlow".into(), json!(self.dock_hover_glow));
+        m.insert("DockGlassPlate".into(), json!(self.dock_glass_plate));
         m.insert("DockIconShadow".into(), json!(self.dock_icon_shadow));
         m.insert("DockIconReflection".into(), json!(self.dock_icon_reflection));
         m.insert("DockReflectionOpacity".into(), json!(self.dock_reflection_opacity));

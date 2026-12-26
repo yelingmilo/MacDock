@@ -730,12 +730,14 @@ impl Dock {
     /// The Settings panel changed the config (already saved): redo what depends on what changed. `relayout`
     /// is false while a size slider is still being dragged (icons are cut again once it is let go).
     pub fn settings_changed(&mut self, old: &Config, relayout: bool) {
-        if old.live_glass != self.cfg.live_glass {
-            // off: stop every capture and fall back to the wallpaper glass; on: the next frame starts them again
+        if old.live_glass != self.cfg.live_glass || old.dock_glass_plate != self.cfg.dock_glass_plate {
+            // off: stop every capture and release glass buffers; on: the next frame rebuilds them
             if let Some(b) = self.backdrop.as_mut() {
                 b.clear();
             }
             self.behind = None;
+            self.wall_strip = None;
+            self.glass_layer = None;
             self.backdrop_gen += 1;
             self.drawn.clear();
             self.wake();
@@ -1894,7 +1896,7 @@ impl Dock {
     fn backdrop_tick(&mut self) {
         let (frames, layout) = std::mem::take(&mut self.bd_due);
         self.bd_last = self.clock.elapsed().as_secs_f64();
-        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) else { return };
+        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass && self.cfg.dock_glass_plate) else { return };
         if frames {
             b.handled(false);
         }
@@ -1929,7 +1931,7 @@ impl Dock {
         let hidden = self.hidden;
         // while the dock is slid away nothing of the glass is on screen, so nothing should be captured for it
         let hot = !hidden && self.hide < 0.6 && self.glass_hot();
-        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) else { return };
+        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass && self.cfg.dock_glass_plate) else { return };
         if hidden {
             b.hover(false);
             if self.glass_timer {
@@ -2545,6 +2547,7 @@ impl Dock {
                 ^ ((self.cfg.dock_bounce_power.to_bits() as u64) << 12)
                 ^ ((self.cfg.dock_hover_glow as u64) << 20)
                 ^ ((self.cfg.dock_icon_shadow as u64) << 22)
+                ^ ((self.cfg.dock_glass_plate as u64) << 23)
                 ^ ((self.cfg.dock_icon_reflection as u64) << 21)
                 ^ ((self.cfg.dock_reflection_opacity.to_bits() as u64) << 28),
         );
@@ -2622,7 +2625,12 @@ impl Dock {
         // colours are (b, g, r, a): the surface is BGRA
         let white = |a: u8| Color::from_rgba8(255, 255, 255, a);
 
-        if let Some(plate) = &plate {
+        if !self.cfg.dock_glass_plate {
+            self.behind = None;
+            self.wall_strip = None;
+            self.glass_layer = None;
+        }
+        if let Some(plate) = plate.as_ref().filter(|_| self.cfg.dock_glass_plate) {
             // soft drop shadow: stacked, growing, faint pills (cheap stand-in for a blur, redrawn every frame).
             // Only the ring outside the plate is filled: the glass covers the rest.
             let sh_alpha = (self.cfg.dock_shadow_depth.clamp(0.0, 1.0) * 14.0).round() as u8;
@@ -2652,7 +2660,7 @@ impl Dock {
             };
             let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize) ^ ((self.cfg.dock_blur_passes as usize) << 56);
             let cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
-                && self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region);
+                && self.backdrop.as_ref().filter(|_| self.cfg.live_glass && self.cfg.dock_glass_plate).is_none_or(|b| b.region() == region);
             if !cached {
                 self.behind = None;
             }
@@ -2667,7 +2675,7 @@ impl Dock {
                     self.wall_strip = Some((region, glass_id, strip));
                 }
                 let mut comp = self.wall_strip.as_ref()?.2.clone();
-                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
+                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass && self.cfg.dock_glass_plate) {
                     if self.hidden {
                         b.clear();
                     } else {
@@ -2756,7 +2764,7 @@ impl Dock {
         if let (false, Some(over)) = (only_backdrop, over.as_mut()) {
         over.fill(Color::TRANSPARENT);
         let mut pm = over.as_mut();
-        if plate.is_some() {
+        if self.cfg.dock_glass_plate && plate.is_some() {
             let mut paint = Paint::default();
             paint.anti_alias = true;
             let grad = |a: u8, b: u8| LinearGradient::new(
@@ -3237,7 +3245,7 @@ impl Dock {
                 }
             }
             DockEv::BackdropRecheck => {
-                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
+                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass && self.cfg.dock_glass_plate) {
                     if !self.hidden && b.update(b.region()) {
                         self.backdrop_gen += 1;
                         self.wake();
@@ -3249,7 +3257,7 @@ impl Dock {
                 self.backdrop_tick();
             }
             DockEv::BackdropReady => {
-                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
+                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass && self.cfg.dock_glass_plate) {
                     if b.take() && !self.hidden {
                         self.backdrop_gen += 1;
                         self.wake();

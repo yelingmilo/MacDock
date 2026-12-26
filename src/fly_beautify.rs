@@ -27,6 +27,7 @@ const ID_TOG_ADAPTIVE: u32 = 33;
 const ID_TOG_REFLECTION: u32 = 34;
 const ID_SL_REFLECTION: u32 = 35;
 const ID_TOG_SHADOW: u32 = 36;
+const ID_TOG_GLASS_PLATE: u32 = 37;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -129,6 +130,15 @@ impl Content for BeautifyFly {
 
         match self.tab {
             Tab::Glass => {
+                y = self.draw_toggle(
+                    ui,
+                    ID_TOG_GLASS_PLATE,
+                    y,
+                    w,
+                    if zh { "显示程序坞玻璃底板" } else { "Show Dock Glass Plate" },
+                    self.cfg.dock_glass_plate,
+                );
+                if self.cfg.dock_glass_plate {
                 let presets = [
                     ("clear", if zh { "清透液态" } else { "Clear Glass" }, (140, 210, 255)),
                     ("frosted", if zh { "深邃磨砂" } else { "Frosted Dark" }, (110, 120, 145)),
@@ -203,6 +213,7 @@ impl Content for BeautifyFly {
                     &format!("{} px", self.cfg.dock_radius.round() as i32),
                     ((self.cfg.dock_radius as f32 - 8.0) / 24.0).clamp(0.0, 1.0),
                 );
+                }
                 let sh_val = if self.cfg.dock_icon_shadow { self.cfg.dock_shadow_depth } else { 0.0 };
                 let sh_lbl = if sh_val <= 0.01 { if zh { "关闭".to_string() } else { "Off".to_string() } } else { format!("{:.0}%", sh_val * 100.0) };
                 y = self.draw_slider(
@@ -319,6 +330,7 @@ impl Content for BeautifyFly {
                 self.cfg.apply_dock_preset("clear");
                 self.cfg.dock_bounce_power = 1.0;
                 self.cfg.dock_hover_glow = true;
+                self.cfg.dock_glass_plate = true;
                 self.cfg.dock_icon_shadow = true;
                 self.cfg.dock_shadow_depth = 1.0;
                 self.cfg.dock_icon_reflection = true;
@@ -375,6 +387,10 @@ impl Content for BeautifyFly {
             }
             ID_SL_BOUNCE => {
                 self.cfg.dock_bounce_power = (fx * 1.8 * 20.0).round() / 20.0;
+                self.emit();
+            }
+            ID_TOG_GLASS_PLATE => {
+                self.cfg.dock_glass_plate = !self.cfg.dock_glass_plate;
                 self.emit();
             }
             ID_TOG_GLOW => {
