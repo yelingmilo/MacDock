@@ -9,8 +9,8 @@ use embed_manifest::manifest::DpiAwareness;
 use embed_manifest::{embed_manifest, new_manifest};
 use std::{env, fs, path::PathBuf};
 
-const PRODUCT: &str = "MacDock";
-const DESCRIPTION: &str = "MacDock - macOS-style dock and menu bar for Windows";
+const PRODUCT: &str = "MiloDock";
+const DESCRIPTION: &str = "MiloDock - macOS-style dock and menu bar for Windows";
 const COMPANY: &str = "Jayson Christopher Lim";
 const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
 
@@ -91,7 +91,7 @@ fn version_info(version: &str) -> Vec<u8> {
             string("OriginalFilename", "macdock.exe"),
             string("ProductName", PRODUCT),
             string("ProductVersion", version),
-            string("Comments", "https://github.com/yelingmilo/MacDock"),
+            string("Comments", "https://github.com/yelingmilo/MiloDock"),
         ],
     );
     let strings = node("StringFileInfo", &[], 0, true, &[table]);
