@@ -6,6 +6,17 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-28
+
+### Added
+- **Dock Glass Plate Toggle (`DockGlassPlate`)**: Added a dedicated switch in both **MacDock Settings → Appearance** and the Dock right-click **Beautify Dock…** popover to hide the bottom rounded-rectangle glass pill, drop shadow ring, border, and specular rim (leaving floating icons only). Turning it off immediately stops live-glass screen capture and releases glass buffers to keep RAM below 20 MB.
+
+### Fixed
+- **Invisible Dock Icons for Zotero & Custom-AUMID Win32 Apps**:
+  - Added `AppsFolder` registration check before building `shell:AppsFolder\<AUMID>` launch specs, falling back to the app's `.exe` path when a Win32 app sets a custom AUMID (e.g. Zotero) that isn't registered in Windows `AppsFolder`.
+  - Fixed 32bpp `RGBX` icon bitmaps with all-zero alpha bytes being discarded as fully transparent, resolved `%1` self-icon resource tokens, and added `SHDefExtractIconW` / `SHGetFileInfoW` + `.lnk` target icon fallbacks.
+  - Prevented failed (`None`) icons from being permanently cached, auto-healed previously pinned invisible items when the app runs, and added a clean monogram squircle fallback tile so no pinned or running app can ever turn invisible on the dock.
+
 ## [0.8.4] - 2026-12-25
 
 ### Added
