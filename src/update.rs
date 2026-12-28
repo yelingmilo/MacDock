@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-const REPO: &str = "yelingmilo/MacDock";
+const REPO: &str = "yelingmilo/MiloDock";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Release {
@@ -60,7 +60,7 @@ pub fn check() -> Result<Option<(String, String)>, String> {
     let (status, body) = crate::claude_oauth::get(
         "api.github.com",
         &format!("/repos/{REPO}/releases/latest"),
-        "Accept: application/vnd.github+json\r\nUser-Agent: MacDock\r\n",
+        "Accept: application/vnd.github+json\r\nUser-Agent: MiloDock\r\n",
     )?;
     if status != 200 {
         return Err(crate::i18n::fmt!("GitHub answered {status}", "GitHub 返回状态码 {status}"));
@@ -78,7 +78,7 @@ pub fn available() -> Option<(String, String)> {
     LATEST.lock().unwrap().as_ref().map(|r| (r.version.clone(), r.url.clone()))
 }
 
-const UA: &str = "User-Agent: MacDock\r\n";
+const UA: &str = "User-Agent: MiloDock\r\n";
 
 /// "macdock.exe" -> "macdock.exe.update-new" / "macdock.exe.update-old", next to it. Names only the updater uses,
 /// so clean-up never touches a backup someone made by hand.
@@ -225,10 +225,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_download() {
-        let (_, body) = crate::claude_oauth::get("api.github.com", "/repos/yelingmilo/MacDock/releases/latest", "Accept: application/vnd.github+json\r\nUser-Agent: MacDock\r\n").unwrap();
+        let (_, body) = crate::claude_oauth::get("api.github.com", "/repos/yelingmilo/MiloDock/releases/latest", "Accept: application/vnd.github+json\r\nUser-Agent: MiloDock\r\n").unwrap();
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let tag = v["tag_name"].as_str().unwrap().to_string();
-        let base = format!("/yelingmilo/MacDock/releases/download/{tag}");
+        let base = format!("/yelingmilo/MiloDock/releases/download/{tag}");
         let (st, bin) = crate::claude_oauth::get_bytes("github.com", &format!("{base}/macdock.exe"), super::UA, 64 << 20).unwrap();
         let (_, sum) = crate::claude_oauth::get_bytes("github.com", &format!("{base}/macdock.exe.sha256"), super::UA, 4096).unwrap();
         println!("{tag}: {st}, {} bytes", bin.len());
