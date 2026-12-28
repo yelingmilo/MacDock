@@ -1150,6 +1150,9 @@ pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
         }
         out[i + 3] = a;
     }
+    if !out.chunks_exact(4).any(|p| p[3] > 8) {
+        return None;
+    }
     Pixmap::from_vec(out, IntSize::from_wh(px, px)?)
 }
 

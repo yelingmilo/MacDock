@@ -22,8 +22,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, PROPERTYKEY,
 };
 use windows::Win32::UI::Shell::{
-    IExtractIconW, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, ShellExecuteW, BHID_SFUIObject,
-    SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    IExtractIconW, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, ShellExecuteW,
+    BHID_SFUIObject, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -152,42 +152,120 @@ pub fn display_name(parsing: &str) -> Option<String> {
 
 // ------------------------------------------------------------------ icons
 
+/// Whether `parsing` resolves to a real Windows Shell item (e.g. a registered `shell:AppsFolder\...` app).
+pub fn item_exists(parsing: &str) -> bool {
+    if parsing.is_empty() {
+        return false;
+    }
+    unsafe {
+        let w = wide(parsing);
+        SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).is_ok()
+    }
+}
+
+/// Prefer `shell:AppsFolder\<aumid>` only when Windows actually registers it there;
+/// desktop apps like Zotero / Gecko / Electron often set a custom window AUMID that
+/// isn't in AppsFolder, so fall back to their `.exe` path so pinning & icons work.
+pub fn best_launch_spec(aumid: Option<&str>, exe: Option<&str>) -> Option<String> {
+    if let Some(a) = aumid.filter(|s| !s.is_empty()) {
+        let apps = format!("shell:AppsFolder\\{a}");
+        if item_exists(&apps) {
+            return Some(apps);
+        }
+    }
+    if let Some(e) = exe.filter(|s| !s.is_empty()) {
+        return Some(e.to_string());
+    }
+    aumid.filter(|s| !s.is_empty()).map(|a| format!("shell:AppsFolder\\{a}"))
+}
+
+/// True when the pixmap contains at least one visible (non-transparent) pixel.
+pub fn has_visible_pixels(pm: &Pixmap) -> bool {
+    pm.data().chunks_exact(4).any(|p| p[3] > 8)
+}
+
+fn scale_down(pm: Pixmap, max_px: u32) -> Option<Pixmap> {
+    if pm.width() <= max_px && pm.height() <= max_px {
+        return Some(pm);
+    }
+    let mut small = Pixmap::new(max_px, max_px)?;
+    let s = max_px as f32 / pm.width().max(pm.height()).max(1) as f32;
+    small.draw_pixmap(
+        0,
+        0,
+        pm.as_ref(),
+        &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() },
+        tiny_skia::Transform::from_scale(s, s),
+        None,
+    );
+    Some(small)
+}
+
+/// Direct Win32 icon extraction fallback for `.exe` / `.lnk` / `.ico` / `.dll` files.
+unsafe fn extract_file_icon(path: &str, max_px: u32) -> Option<Pixmap> {
+    if path.is_empty() || path.to_ascii_lowercase().starts_with("shell:") {
+        return None;
+    }
+    let px = max_px.clamp(16, 256);
+    let w = wide(path);
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".ico") {
+        let mut hicon = HICON::default();
+        let res = windows::Win32::UI::Shell::SHDefExtractIconW(PCWSTR(w.as_ptr()), 0, 0, Some(&mut hicon), None, px);
+        if !hicon.0.is_null() {
+            let pm = res.ok().ok().and_then(|_| crate::gfx::icon_pixmap(hicon, px)).filter(has_visible_pixels);
+            let _ = DestroyIcon(hicon);
+            if pm.is_some() {
+                return pm;
+            }
+        }
+    }
+    let mut sfi = SHFILEINFOW::default();
+    let ok = SHGetFileInfoW(
+        PCWSTR(w.as_ptr()),
+        windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+        Some(&mut sfi),
+        size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_LARGEICON,
+    );
+    if ok != 0 && !sfi.hIcon.0.is_null() {
+        let pm = crate::gfx::icon_pixmap(sfi.hIcon, px).filter(has_visible_pixels);
+        let _ = DestroyIcon(sfi.hIcon);
+        if pm.is_some() {
+            return pm;
+        }
+    }
+    None
+}
+
 /// The shell's own icon for anything parseable (shell:AppsFolder\…, .lnk, .exe), as premultiplied BGRA.
 /// Shrunk to `max_px` so the cache holds what is drawn, not 256 px originals.
 pub fn icon(parsing: &str, max_px: u32) -> Option<Pixmap> {
-    if let Some(pm) = crate::gfx::load_cached_icon(parsing, max_px) {
+    if parsing.is_empty() {
+        return None;
+    }
+    if let Some(pm) = crate::gfx::load_cached_icon(parsing, max_px).filter(has_visible_pixels) {
         return Some(pm);
     }
     let pm = unsafe {
         let w = wide(parsing);
-        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
-        // Prefer native resources: the image factory can pad a small preview inside a bordered canvas.
-        if let Some(pm) = resource_icon(&item, parsing, max_px) {
-            pm
-        } else {
+        let from_shell = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).ok().and_then(|item| {
+            // Prefer native resources: the image factory can pad a small preview inside a bordered canvas.
+            if let Some(pm) = resource_icon(&item, parsing, max_px).filter(has_visible_pixels) {
+                return Some(pm);
+            }
             let f: IShellItemImageFactory = item.cast().ok()?;
             let ask = if max_px > 128 { 256 } else { 128 };
             let hbm = f.GetImage(SIZE { cx: ask, cy: ask }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
             let pm = hbitmap_pixels(hbm);
             let _ = DeleteObject(hbm);
-            let pm = pm?;
-            if pm.width() <= max_px {
-                pm
-            } else {
-                let mut small = Pixmap::new(max_px, max_px)?;
-                let s = max_px as f32 / pm.width() as f32;
-                small.draw_pixmap(
-                    0,
-                    0,
-                    pm.as_ref(),
-                    &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() },
-                    tiny_skia::Transform::from_scale(s, s),
-                    None,
-                );
-                small
-            }
-        }
-    };
+            let pm = pm.filter(has_visible_pixels)?;
+            scale_down(pm, max_px).filter(has_visible_pixels)
+        });
+        from_shell
+            .or_else(|| extract_file_icon(parsing, max_px))
+            .or_else(|| link_target(parsing).and_then(|t| extract_file_icon(&t, max_px)))
+    }?;
     crate::gfx::save_cached_icon(parsing, max_px, &pm);
     Some(pm)
 }
@@ -198,7 +276,16 @@ unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Option
     let mut buf = [0u16; 1024];
     let (mut idx, mut flags) = (0i32, 0u32);
     x.GetIconLocation(0, &mut buf, &mut idx, &mut flags).ok()?;
-    let loc = from_wide(&buf);
+    let mut loc = from_wide(&buf);
+    if loc == "%1" {
+        if let Some(t) = link_target(parsing).or_else(|| (!parsing.to_ascii_lowercase().starts_with("shell:")).then(|| parsing.to_string())) {
+            loc = t;
+            let wloc = wide(&loc);
+            let n = wloc.len().min(buf.len());
+            buf[..n].copy_from_slice(&wloc[..n]);
+            idx = 0;
+        }
+    }
     let lower = loc.to_ascii_lowercase();
     if let Some(cut) = lower.rfind(".png").filter(|&i| {
         let suffix = &lower[i + 4..];
@@ -289,14 +376,26 @@ unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<Pixmap> {
         let sy = if bm.bmHeight > 0 { h - 1 - y } else { y };
         std::ptr::copy_nonoverlapping(src.add(sy * stride), v.as_mut_ptr().add(y * w * 4), w * 4);
     }
-    // some icons come back with colour above alpha; clamp so the premultiplied invariant holds
-    for p in v.chunks_exact_mut(4) {
-        let a = p[3];
-        p[0] = p[0].min(a);
-        p[1] = p[1].min(a);
-        p[2] = p[2].min(a);
+    // Classic Win32 / Gecko icons can come back from GetImage as 32bpp RGBX (all alpha == 0
+    // with non-zero RGB). Recover their alpha instead of clamping every pixel to invisible.
+    let any_alpha = v.chunks_exact(4).any(|p| p[3] != 0);
+    let any_rgb = v.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0);
+    if !any_alpha && any_rgb {
+        for p in v.chunks_exact_mut(4) {
+            if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+                p[3] = 255;
+            }
+        }
+    } else {
+        // some icons come back with colour above alpha; clamp so the premultiplied invariant holds
+        for p in v.chunks_exact_mut(4) {
+            let a = p[3];
+            p[0] = p[0].min(a);
+            p[1] = p[1].min(a);
+            p[2] = p[2].min(a);
+        }
     }
-    Pixmap::from_vec(v, IntSize::from_wh(w as u32, h as u32)?)
+    Pixmap::from_vec(v, IntSize::from_wh(w as u32, h as u32)?).filter(has_visible_pixels)
 }
 
 // ------------------------------------------------------------------ windows

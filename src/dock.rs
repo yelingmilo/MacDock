@@ -980,13 +980,15 @@ impl Dock {
             }
         }
         let ask = if self.cfg.icon_tiles { 256 } else { px };
-        let raw = shell::icon(spec, ask).or_else(|| exe.and_then(|e| shell::icon(e, ask)))?;
+        let raw = shell::icon(spec, ask)
+            .or_else(|| exe.and_then(|e| shell::icon(e, ask)))
+            .or_else(|| shell::link_target(spec).and_then(|t| shell::icon(&t, ask)))?;
         if self.cfg.icon_tiles {
             if let Some(t) = tile::make(&raw, px) {
                 return Some(Rc::new(t));
             }
         }
-        Some(Rc::new(raw))
+        shell::has_visible_pixels(&raw).then(|| Rc::new(raw))
     }
 
     fn pinned_item(&mut self, spec: &str) -> Item {
@@ -1017,7 +1019,7 @@ impl Dock {
         } else {
             it.exe = Some(spec.to_string());
         }
-        let (name, icon) = self.icons.get(&key).cloned().unwrap_or_else(|| {
+        let (name, icon) = self.icons.get(&key).filter(|(_, ic)| ic.is_some()).cloned().unwrap_or_else(|| {
             let mut name = shell::display_name(spec)
                 .unwrap_or_else(|| shell::friendly_name(it.exe.as_deref(), it.aumid.as_deref(), spec));
             if it.exe.is_some() && name.to_lowercase().ends_with(".exe") {
@@ -1026,28 +1028,29 @@ impl Dock {
             let icon = self.app_icon(&key, spec, it.exe.as_deref());
             (name, icon)
         });
-        self.icons.insert(key, (name.clone(), icon.clone()));
+        if icon.is_some() {
+            self.icons.insert(key, (name.clone(), icon.clone()));
+        }
         it.name = name;
         it.icon = icon;
         it
     }
 
     fn running_item(&mut self, key: String, w: &AppWindow) -> Item {
-        let src = match (&w.aumid, &w.exe) {
-            (Some(a), _) => format!("shell:AppsFolder\\{a}"),
-            (None, Some(e)) => e.clone(),
-            _ => String::new(),
-        };
-        let (name, icon) = self.icons.get(&key).cloned().unwrap_or_else(|| {
+        let launch = shell::best_launch_spec(w.aumid.as_deref(), w.exe.as_deref());
+        let src = launch.clone().unwrap_or_default();
+        let (name, icon) = self.icons.get(&key).filter(|(_, ic)| ic.is_some()).cloned().unwrap_or_else(|| {
             let name = shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title);
             let icon = self.app_icon(&key, &src, w.exe.as_deref());
             (name, icon)
         });
-        self.icons.insert(key.clone(), (name.clone(), icon.clone()));
+        if icon.is_some() {
+            self.icons.insert(key.clone(), (name.clone(), icon.clone()));
+        }
         let mut it = Item::new(key, name, icon, 0.0);
         it.aumid = w.aumid.clone();
         it.exe = w.exe.clone();
-        it.launch = if w.aumid.is_some() { Some(src) } else { w.exe.clone() };
+        it.launch = launch;
         it
     }
 
@@ -1080,11 +1083,7 @@ impl Dock {
                 continue;
             }
             let rec = self.running_now.remove(&key).unwrap_or_else(|| {
-                let launch = match (&w.aumid, &w.exe) {
-                    (Some(a), _) => Some(format!("shell:AppsFolder\\{a}")),
-                    (None, Some(e)) => Some(e.clone()),
-                    _ => None,
-                };
+                let launch = shell::best_launch_spec(w.aumid.as_deref(), w.exe.as_deref());
                 serde_json::json!({
                     "Key": key, "Launch": launch, "Exe": w.exe, "Aumid": w.aumid,
                     "Name": shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title),
@@ -1121,6 +1120,16 @@ impl Dock {
 
         for w in wins {
             if let Some(owner) = best_pinned_match(&next, &w) {
+                if next[owner].icon.is_none() {
+                    if let Some(exe) = w.exe.clone() {
+                        next[owner].exe = Some(exe.clone());
+                        let spec = next[owner].launch.clone().unwrap_or_else(|| exe.clone());
+                        if let Some(ic) = self.app_icon(&next[owner].key, &spec, Some(&exe)) {
+                            self.icons.insert(next[owner].key.clone(), (next[owner].name.clone(), Some(ic.clone())));
+                            next[owner].icon = Some(ic);
+                        }
+                    }
+                }
                 next[owner].wins.push(w);
                 continue;
             }
@@ -1640,7 +1649,8 @@ impl Dock {
     }
 
     fn keep(&mut self, i: usize) {
-        let Some(l) = self.items[i].launch.clone() else { return };
+        let it = &self.items[i];
+        let Some(l) = shell::best_launch_spec(it.aumid.as_deref(), it.exe.as_deref()).or_else(|| it.launch.clone()) else { return };
         self.cfg.pinned.push(l);
         self.persist();
         // it reappears as a pinned item right away, in the same spot of the running list's order
@@ -2917,6 +2927,34 @@ impl Dock {
                         gpaint.blend_mode = tiny_skia::BlendMode::Screen;
                         pm.fill_path(&gp, &gpaint, FillRule::Winding, base, item_mask);
                     }
+                }
+            }
+            if it.icon.is_none() {
+                // Fallback squircle tile with app initial so a broken/iconless shortcut never turns invisible.
+                let pad = (it.size * 0.08) as f32;
+                let sz = (it.size - pad as f64 * 2.0).max(4.0) as f32;
+                let rx = (ix as f32) + pad;
+                let ry = (iy as f32) + pad;
+                let rr = (sz * 0.24).max(3.0);
+                if let Some(rp) = gfx::rrect(rx, ry, sz, sz, rr) {
+                    let mut fp = Paint::default();
+                    fp.anti_alias = true;
+                    fp.set_color(Color::from_rgba8(140, 110, 95, (235.0 * opacity as f32).round() as u8));
+                    pm.fill_path(&rp, &fp, FillRule::Winding, base, item_mask);
+                    let mut rp_rim = Paint::default();
+                    rp_rim.anti_alias = true;
+                    rp_rim.set_color(Color::from_rgba8(255, 255, 255, (72.0 * opacity as f32).round() as u8));
+                    pm.stroke_path(&rp, &rp_rim, &Stroke { width: 1.0, ..Default::default() }, base, item_mask);
+                }
+                let ch: String = it.name.chars().find(|c| !c.is_whitespace()).unwrap_or('?').to_uppercase().collect();
+                let fpx = ((sz * 0.52) * dpi as f32).round().max(10.0) as i32;
+                if let Some(glyph) = gfx::text_ex(&ch, Font { face: gfx::ui_face(), px: fpx, weight: 600 }, (255, 255, 255)) {
+                    let gw = glyph.width() as f32 / dpi as f32;
+                    let gh = glyph.height() as f32 / dpi as f32;
+                    let gx = rx + (sz - gw) * 0.5;
+                    let gy = ry + (sz - gh) * 0.5;
+                    let gtf = base.pre_translate(gx, gy).pre_scale(1.0 / dpi as f32, 1.0 / dpi as f32);
+                    pm.draw_pixmap(0, 0, glyph.as_ref(), &PixmapPaint { opacity: opacity as f32, quality: FilterQuality::Bilinear, ..Default::default() }, gtf, item_mask);
                 }
             }
             if let Some(ic) = &it.icon {
