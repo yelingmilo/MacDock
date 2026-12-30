@@ -77,15 +77,19 @@ fn read_media(prev: Option<&Media>) -> Option<Media> {
         crate::shell::friendly_name(None, Some(&source_id), &source_id)
     };
     let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-    let title = p.Title().ok()?.to_string();
+    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Playback::Playing);
+    let mut title = p.Title().map(|t| t.to_string()).unwrap_or_default();
     if title.is_empty() {
-        return None;
+        if playing && !source_name.is_empty() {
+            title = source_name.clone();
+        } else {
+            return None;
+        }
     }
     let mut artist = p.Artist().map(|a| a.to_string()).unwrap_or_default();
     if artist.is_empty() {
         artist = source_name.clone();
     }
-    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Playback::Playing);
     // the art is decoded once per song and source
     let art = match prev.filter(|m| m.title == title && m.artist == artist && m.source_id == source_id) {
         Some(m) => m.art.clone(),
@@ -99,7 +103,7 @@ fn read_media(prev: Option<&Media>) -> Option<Media> {
             r.LoadAsync(size).ok()?.get().ok()?;
             let mut buf = vec![0u8; size as usize];
             r.ReadBytes(&mut buf).ok()?;
-            crate::gfx::image_bytes(&buf, 256).map(Arc::new)
+            crate::gfx::image_bytes(&buf, 128).map(Arc::new)
         })(),
     };
     let (pos_ms, dur_ms) = match s.GetTimelineProperties() {

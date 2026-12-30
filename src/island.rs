@@ -415,6 +415,9 @@ pub struct Island {
 
     media: Option<Media>,
     media_gen: u64,
+    media_paused_until: Option<Instant>,
+    art_cache: Option<(u64, u32, Pixmap)>,
+    last_eq_draw: Option<Instant>,
     accent: (u8, u8, u8),
 
     last_vol: Option<f32>,
@@ -583,6 +586,9 @@ impl Island {
             eq_phase: 0.0,
             media: None,
             media_gen: 0,
+            media_paused_until: None,
+            art_cache: None,
+            last_eq_draw: None,
             accent: (10, 132, 255),
             last_vol: crate::sysctl::volume(),
             last_ac: None,
@@ -682,6 +688,9 @@ impl Island {
             self.shadow_cache = None;
             self.media = None;
             self.media_gen = 0;
+            self.media_paused_until = None;
+            self.art_cache = None;
+            self.last_eq_draw = None;
             self.sync_poll_timer();
             unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
             crate::gfx::trim_working_set();
@@ -692,13 +701,21 @@ impl Island {
         }
     }
 
+    fn show_compact_media(&self) -> bool {
+        let Some(ref m) = self.media else { return false };
+        if m.playing {
+            return true;
+        }
+        self.media_paused_until.is_some_and(|until| self.hovered || Instant::now() < until)
+    }
+
     fn sync_poll_timer(&mut self) {
         let want = if self.hidden {
             0
         } else if self.expanded
             || self.hud.is_some()
             || self.pomo.running
-            || self.media.as_ref().is_some_and(|m| m.playing)
+            || self.show_compact_media()
         {
             350
         } else {
@@ -755,6 +772,13 @@ impl Island {
             }
         }
 
+        if let Some(until) = self.media_paused_until {
+            if !self.hovered && now >= until {
+                self.media_paused_until = None;
+                self.sync_targets();
+            }
+        }
+        let springs_moving = self.w_spring.active() || self.h_spring.active();
         if self.reduce_motion {
             let (tw, th) = self.target_size();
             self.w_spring.snap(tw);
@@ -763,8 +787,16 @@ impl Island {
             self.w_spring.step(dt, 290.0, 25.0);
             self.h_spring.step(dt, 290.0, 25.0);
         }
-        if self.media.as_ref().is_some_and(|m| m.playing) {
+        let playing = self.media.as_ref().is_some_and(|m| m.playing);
+        if playing {
             self.eq_phase = (self.eq_phase + dt * 6.5) % 628.0;
+        }
+        // When springs are settled and only the tiny equalizer is animating, cap redraws at ~18 FPS
+        if !springs_moving && !self.w_spring.active() && !self.h_spring.active() && self.hud.is_none() && playing {
+            if self.last_eq_draw.is_some_and(|t| now.duration_since(t) < Duration::from_millis(55)) {
+                return;
+            }
+            self.last_eq_draw = Some(now);
         }
         self.draw();
     }
@@ -819,6 +851,9 @@ impl Island {
                 self.hovered = false;
                 self.hover_id = None;
                 self.pressed_id = None;
+                if self.media_paused_until.is_some_and(|until| Instant::now() >= until) {
+                    self.media_paused_until = None;
+                }
                 self.sync_targets();
                 self.draw();
             }
@@ -951,9 +986,32 @@ impl Island {
                     self.show_hud(Hud::Copied, 1200);
                 }
             }
-            ID_MEDIA_PREV => widget_data::media_cmd(0),
-            ID_MEDIA_PLAY => widget_data::media_cmd(1),
-            ID_MEDIA_NEXT => widget_data::media_cmd(2),
+            ID_MEDIA_PREV => {
+                widget_data::media_cmd(0);
+                if self.media_paused_until.is_some() {
+                    self.media_paused_until = Some(Instant::now() + Duration::from_secs(12));
+                }
+            }
+            ID_MEDIA_PLAY => {
+                widget_data::media_cmd(1);
+                if let Some(m) = self.media.as_mut() {
+                    m.playing = !m.playing;
+                    m.updated_at = Instant::now();
+                    if m.playing {
+                        self.media_paused_until = None;
+                    } else {
+                        self.media_paused_until = Some(Instant::now() + Duration::from_secs(12));
+                    }
+                    self.sync_targets();
+                    self.sync_poll_timer();
+                }
+            }
+            ID_MEDIA_NEXT => {
+                widget_data::media_cmd(2);
+                if self.media_paused_until.is_some() {
+                    self.media_paused_until = Some(Instant::now() + Duration::from_secs(12));
+                }
+            }
             ID_MEDIA_SOURCE => widget_data::media_cycle_source(1),
             ID_POMO_TOGGLE => {
                 self.pomo.toggle();
@@ -1030,17 +1088,33 @@ impl Island {
         // 2. Media session
         let (media, gen) = widget_data::media(true);
         if gen != self.media_gen {
+            let was_playing = self.media.as_ref().is_some_and(|m| m.playing);
             self.media_gen = gen;
+            self.art_cache = None;
             if let Some(ref m) = media {
                 if let Some(ref art) = m.art {
                     self.accent = dominant_accent(art);
                 } else {
                     self.accent = (10, 132, 255);
                 }
+                if m.playing {
+                    self.media_paused_until = None;
+                } else if was_playing {
+                    self.media_paused_until = Some(now + Duration::from_secs(12));
+                }
+            } else {
+                self.media_paused_until = None;
             }
             self.media = media;
             self.sync_targets();
             dirty = true;
+        }
+        if let Some(until) = self.media_paused_until {
+            if !self.hovered && now >= until {
+                self.media_paused_until = None;
+                self.sync_targets();
+                dirty = true;
+            }
         }
 
         // 3. Volume HUD detection
@@ -1113,8 +1187,8 @@ impl Island {
         if self.hud.is_some() {
             return (242.0 + extra_w, 38.0 + extra_h);
         }
-        if self.media.as_ref().is_some_and(|m| m.playing) {
-            return (252.0 + extra_w, 36.0 + extra_h);
+        if self.show_compact_media() {
+            return (316.0 + extra_w, 36.0 + extra_h);
         }
         if self.pomo.running {
             return (196.0 + extra_w, 34.0 + extra_h);
@@ -1138,10 +1212,10 @@ impl Island {
     }
 
     fn canvas_dims(&self) -> (f32, f32) {
-        if self.expanded || self.w_spring.value > 270.0 || self.h_spring.value > 46.0 {
+        if self.expanded || self.w_spring.value > 332.0 || self.h_spring.value > 46.0 {
             (CANVAS_W, CANVAS_H)
         } else {
-            (296.0, 66.0)
+            (360.0, 66.0)
         }
     }
 
@@ -1245,10 +1319,13 @@ impl Island {
             p.set_color(Color::from_rgba8(14, 15, 20, 245));
             pm.fill_path(path, &p, FillRule::Winding, Transform::identity(), None);
 
-            // Subtle ambient border glow tinted with album art accent when playing
+            // Subtle ambient border glow tinted with album art accent when media is active
             let playing = self.media.as_ref().is_some_and(|m| m.playing);
+            let compact_media = self.show_compact_media();
             let (br, bg, bb, ba) = if playing {
                 (self.accent.0, self.accent.1, self.accent.2, if self.hovered || self.expanded { 135 } else { 90 })
+            } else if compact_media {
+                (self.accent.0, self.accent.1, self.accent.2, if self.hovered { 95 } else { 58 })
             } else {
                 (255, 255, 255, if self.hovered || self.expanded { 58 } else { 36 })
             };
@@ -1269,7 +1346,25 @@ impl Island {
         self.surface = Some(surf);
     }
 
-    fn draw_compact(&self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
+    fn draw_cached_art(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, sz: f32, r: f32) -> bool {
+        let d = self.dpi;
+        let sz_px = (sz * d).round().max(1.0) as u32;
+        let need_build = self.art_cache.as_ref().is_none_or(|(g, s, _)| *g != self.media_gen || *s != sz_px);
+        if need_build {
+            let built = self.media.as_ref().and_then(|m| m.art.as_ref()).and_then(|src| {
+                make_rounded_thumb(src, sz_px, r * d)
+            });
+            self.art_cache = built.map(|p| (self.media_gen, sz_px, p));
+        }
+        if let Some((_, _, ref thumb)) = self.art_cache {
+            gfx::blit_over(pm, thumb, (x * d).round() as i32, (y * d).round() as i32);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn draw_compact(&mut self, pm: &mut tiny_skia::PixmapMut, x: f32, y: f32, w: f32, h: f32) {
         let d = self.dpi;
         let cy = y + h / 2.0;
 
@@ -1312,26 +1407,65 @@ impl Island {
             return;
         }
 
-        // Priority 2: Now Playing live activity
-        if let Some(ref m) = self.media {
-            if m.playing {
-                let art_sz = 22.0;
-                let ax = x + 9.0;
-                let ay = cy - art_sz / 2.0;
-                if let Some(ref art) = m.art {
-                    draw_rounded_image(pm, art, ax * d, ay * d, art_sz * d, 5.0 * d);
-                } else {
-                    fill_rrect(pm, ax * d, ay * d, art_sz * d, art_sz * d, 5.0 * d, (self.accent.0, self.accent.1, self.accent.2, 200));
-                    draw_glyph(pm, (ax + art_sz / 2.0) * d, cy * d, '\u{E8D6}', 11.0 * d, (255, 255, 255));
-                }
-                // Equalizer bars on the right
-                draw_eq(pm, (x + w - 30.0) * d, cy * d, self.eq_phase, self.accent, d, 4);
-                // Song title in the middle
-                let tx = ax + art_sz + 8.0;
-                let max_tw = (w - art_sz - 56.0).max(40.0);
-                draw_text_mid(pm, tx * d, cy * d, &m.title, 12.0 * d, 600, (245, 247, 252), Some(max_tw * d));
-                return;
+        // Priority 2: Now Playing live activity with inline Prev / Play-Pause / Next controls
+        if self.show_compact_media() {
+            let (title, playing) = match self.media.as_ref() {
+                Some(m) => (m.title.clone(), m.playing),
+                None => return,
+            };
+            let art_sz = 22.0;
+            let ax = x + 8.0;
+            let ay = cy - art_sz / 2.0;
+            if !self.draw_cached_art(pm, ax, ay, art_sz, 5.5) {
+                fill_rrect(pm, ax * d, ay * d, art_sz * d, art_sz * d, 5.5 * d, (self.accent.0, self.accent.1, self.accent.2, 205));
+                draw_glyph(pm, (ax + art_sz / 2.0) * d, cy * d, '\u{E8D6}', 11.0 * d, (255, 255, 255));
             }
+
+            // Inline transport controls on the right: Previous / Play-Pause / Next
+            let btn_sz = 22.0;
+            let btn_gap = 3.0;
+            let by = cy - btn_sz / 2.0;
+            let bx_next = x + w - 8.0 - btn_sz;
+            let bx_play = bx_next - btn_gap - btn_sz;
+            let bx_prev = bx_play - btn_gap - btn_sz;
+            let btns = [
+                (ID_MEDIA_PREV, '\u{E892}', bx_prev),
+                (ID_MEDIA_PLAY, if playing { '\u{E769}' } else { '\u{E768}' }, bx_play),
+                (ID_MEDIA_NEXT, '\u{E893}', bx_next),
+            ];
+            for (id, glyph, bx) in btns {
+                // Generous vertical hit box spanning the capsule height for effortless clicks
+                self.hits.push(Hit { id, x: bx - 1.0, y: y + 2.0, w: btn_sz + 2.0, h: (h - 4.0).max(btn_sz) });
+                let primary = id == ID_MEDIA_PLAY;
+                let hov = self.hover_id == Some(id);
+                let pressed = self.pressed_id == Some(id);
+                let bg = if primary {
+                    let a = if pressed { 195 } else if hov { 250 } else { 225 };
+                    (255, 255, 255, a)
+                } else {
+                    let a = if pressed { 65 } else if hov { 48 } else { 18 };
+                    (255, 255, 255, a)
+                };
+                fill_rrect(pm, bx * d, by * d, btn_sz * d, btn_sz * d, (btn_sz / 2.0) * d, bg);
+                let fg = if primary { (16, 18, 24) } else { (242, 246, 255) };
+                draw_glyph(pm, (bx + btn_sz / 2.0) * d, cy * d, glyph, 10.5 * d, fg);
+            }
+
+            // Compact 3-bar equalizer just left of the transport buttons while playing
+            let eq_reserve = if playing {
+                let eq_x = bx_prev - 18.0;
+                draw_eq(pm, eq_x * d, cy * d, self.eq_phase, self.accent, d, 3);
+                22.0
+            } else {
+                6.0
+            };
+
+            // Track title in the middle
+            let tx = ax + art_sz + 7.0;
+            let max_tw = (bx_prev - eq_reserve - tx).max(36.0);
+            let title_col = if playing { (245, 247, 252) } else { (195, 202, 215) };
+            draw_text_mid(pm, tx * d, cy * d, &title, 11.8 * d, 600, title_col, Some(max_tw * d));
+            return;
         }
 
         // Priority 3: Active Pomodoro timer
@@ -1441,19 +1575,19 @@ impl Island {
         let art_sz = if has_seek { 58.0 } else { 64.0 };
         let ay = if has_seek { y + 4.0 } else { y + (h - art_sz) / 2.0 };
 
-        if let Some(ref m) = self.media {
-            if let Some(ref art) = m.art {
-                draw_rounded_image(pm, art, x * d, ay * d, art_sz * d, 11.0 * d);
-            } else {
+        if self.media.is_some() {
+            if !self.draw_cached_art(pm, x, ay, art_sz, 11.0) {
                 fill_rrect(pm, x * d, ay * d, art_sz * d, art_sz * d, 11.0 * d, (self.accent.0, self.accent.1, self.accent.2, 160));
                 draw_glyph(pm, (x + art_sz / 2.0) * d, (ay + art_sz / 2.0) * d, '\u{E8D6}', 22.0 * d, (255, 255, 255));
             }
-            let tx = x + art_sz + 14.0;
-            let tw = (w - art_sz - 16.0).max(100.0);
-            draw_text_mid(pm, tx * d, (ay + 12.0) * d, &m.title, 13.5 * d, 600, (248, 250, 255), Some((tw - 34.0) * d));
-            draw_text_mid(pm, tx * d, (ay + 29.0) * d, &m.artist, 11.0 * d, 400, (165, 173, 188), Some((tw - 10.0) * d));
-            if m.playing {
-                draw_eq(pm, (x + w - 26.0) * d, (ay + 12.0) * d, self.eq_phase, self.accent, d, 4);
+            if let Some(ref m) = self.media {
+                let tx = x + art_sz + 14.0;
+                let tw = (w - art_sz - 16.0).max(100.0);
+                draw_text_mid(pm, tx * d, (ay + 12.0) * d, &m.title, 13.5 * d, 600, (248, 250, 255), Some((tw - 34.0) * d));
+                draw_text_mid(pm, tx * d, (ay + 29.0) * d, &m.artist, 11.0 * d, 400, (165, 173, 188), Some((tw - 10.0) * d));
+                if m.playing {
+                    draw_eq(pm, (x + w - 26.0) * d, (ay + 12.0) * d, self.eq_phase, self.accent, d, 4);
+                }
             }
         } else {
             fill_rrect(pm, x * d, ay * d, art_sz * d, art_sz * d, 12.0 * d, (255, 255, 255, 20));
@@ -1791,18 +1925,20 @@ fn draw_eq(pm: &mut tiny_skia::PixmapMut, x: f32, cy: f32, phase: f32, rgb: (u8,
     }
 }
 
-fn draw_rounded_image(pm: &mut tiny_skia::PixmapMut, src: &Pixmap, x: f32, y: f32, sz: f32, r: f32) {
-    let mut mask = tiny_skia::Mask::new(pm.width(), pm.height());
+fn make_rounded_thumb(src: &Pixmap, sz_px: u32, r_px: f32) -> Option<Pixmap> {
+    let mut out = Pixmap::new(sz_px, sz_px)?;
+    let mut mask = tiny_skia::Mask::new(sz_px, sz_px);
     if let Some(ref mut m) = mask {
-        if let Some(path) = gfx::rrect(x, y, sz, sz, r) {
+        if let Some(path) = gfx::rrect(0.0, 0.0, sz_px as f32, sz_px as f32, r_px) {
             m.fill_path(&path, FillRule::Winding, true, Transform::identity());
         }
     }
-    let sx = sz / src.width().max(1) as f32;
-    let sy = sz / src.height().max(1) as f32;
-    let t = Transform::from_scale(sx, sy).post_translate(x, y);
+    let sx = sz_px as f32 / src.width().max(1) as f32;
+    let sy = sz_px as f32 / src.height().max(1) as f32;
+    let t = Transform::from_scale(sx, sy);
     let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-    pm.draw_pixmap(0, 0, src.as_ref(), &paint, t, mask.as_ref());
+    out.draw_pixmap(0, 0, src.as_ref(), &paint, t, mask.as_ref());
+    Some(out)
 }
 
 fn measure_w(s: &str, px: f32, weight: i32) -> f32 {
